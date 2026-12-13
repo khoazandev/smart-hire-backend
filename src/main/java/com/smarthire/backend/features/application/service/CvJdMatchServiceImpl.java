@@ -1,12 +1,18 @@
 package com.smarthire.backend.features.application.service;
 
+import com.smarthire.backend.core.exception.ForbiddenException;
 import com.smarthire.backend.core.exception.ResourceNotFoundException;
+import com.smarthire.backend.core.security.SecurityUtils;
 import com.smarthire.backend.features.application.dto.CvJdMatchResponse;
 import com.smarthire.backend.features.application.entity.Application;
 import com.smarthire.backend.features.application.entity.ApplicationAiResult;
 import com.smarthire.backend.features.application.repository.ApplicationAiResultRepository;
 import com.smarthire.backend.features.application.repository.ApplicationRepository;
+import com.smarthire.backend.features.auth.entity.User;
+import com.smarthire.backend.features.job.entity.Job;
+import com.smarthire.backend.features.job.repository.JobRepository;
 import com.smarthire.backend.infrastructure.ai.service.AiService;
+import com.smarthire.backend.shared.enums.Role;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -25,6 +31,7 @@ public class CvJdMatchServiceImpl implements CvJdMatchService {
 
     private final ApplicationRepository applicationRepository;
     private final ApplicationAiResultRepository aiResultRepository;
+    private final JobRepository jobRepository;
     private final AiService aiService;
 
     @Override
@@ -33,6 +40,7 @@ public class CvJdMatchServiceImpl implements CvJdMatchService {
         Application application = applicationRepository.findById(applicationId)
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "Application not found with id: " + applicationId));
+        verifyApplicationAccess(application);
 
         // Nếu đã có result và không force → trả về result cũ
         if (!forceReAnalyze && application.getAiResult() != null) {
@@ -82,6 +90,7 @@ public class CvJdMatchServiceImpl implements CvJdMatchService {
         Application application = applicationRepository.findById(applicationId)
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "Application not found with id: " + applicationId));
+        verifyApplicationAccess(application);
 
         ApplicationAiResult aiResult = aiResultRepository.findByApplicationId(applicationId)
                 .orElseThrow(() -> new ResourceNotFoundException(
@@ -93,10 +102,41 @@ public class CvJdMatchServiceImpl implements CvJdMatchService {
     @Override
     @Transactional(readOnly = true)
     public List<CvJdMatchResponse> getMatchResultsByJob(Long jobId) {
+        Job job = jobRepository.findById(jobId)
+                .orElseThrow(() -> new ResourceNotFoundException("Job not found with id: " + jobId));
+        verifyJobOwnerOrAdmin(job);
+
         List<ApplicationAiResult> results = aiResultRepository.findByApplicationJobId(jobId);
         return results.stream()
                 .map(r -> toResponse(r, r.getApplication()))
                 .toList();
+    }
+
+    private void verifyApplicationAccess(Application application) {
+        User currentUser = SecurityUtils.getCurrentUser();
+        if (currentUser.getRole() == Role.ADMIN) {
+            return;
+        }
+        boolean isCandidate = application.getCandidateProfile() != null
+                && application.getCandidateProfile().getUser() != null
+                && application.getCandidateProfile().getUser().getId().equals(currentUser.getId());
+        if (isCandidate) {
+            return;
+        }
+        verifyJobOwnerOrAdmin(application.getJob());
+    }
+
+    private void verifyJobOwnerOrAdmin(Job job) {
+        User currentUser = SecurityUtils.getCurrentUser();
+        if (currentUser.getRole() == Role.ADMIN) {
+            return;
+        }
+        boolean isJobCreator = job.getCreatedBy() != null && job.getCreatedBy().getId().equals(currentUser.getId());
+        boolean isCompanyOwner = job.getCompany() != null && job.getCompany().getCreatedBy() != null
+                && job.getCompany().getCreatedBy().getId().equals(currentUser.getId());
+        if (!isJobCreator && !isCompanyOwner) {
+            throw new ForbiddenException("You do not have permission to access AI match results for this job");
+        }
     }
 
     // ══════════════════════════════════════════════

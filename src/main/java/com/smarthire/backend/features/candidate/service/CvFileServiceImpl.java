@@ -10,6 +10,7 @@ import com.smarthire.backend.features.candidate.entity.CvFile;
 import com.smarthire.backend.features.candidate.repository.CandidateProfileRepository;
 import com.smarthire.backend.features.candidate.repository.CvFileRepository;
 import com.smarthire.backend.infrastructure.storage.FileStorageService;
+import com.smarthire.backend.shared.constants.ApiPaths;
 import com.smarthire.backend.shared.enums.CvFileType;
 import com.smarthire.backend.shared.enums.CvSource;
 import lombok.RequiredArgsConstructor;
@@ -61,15 +62,18 @@ public class CvFileServiceImpl implements CvFileService {
         return cvFile;
     }
 
-    private CvFileType resolveFileType(String contentType) {
-        if (contentType == null) {
-            throw new BadRequestException("File content type is required");
+    private CvFileType resolveFileTypeFromPath(String relativePath) {
+        if (relativePath == null) {
+            throw new BadRequestException("Invalid stored CV file");
         }
-        return switch (contentType) {
-            case "application/pdf" -> CvFileType.PDF;
-            case "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> CvFileType.DOCX;
-            default -> throw new BadRequestException("Invalid CV file type. Only PDF and DOCX are allowed.");
-        };
+        String lower = relativePath.toLowerCase();
+        if (lower.endsWith(".pdf")) {
+            return CvFileType.PDF;
+        }
+        if (lower.endsWith(".docx")) {
+            return CvFileType.DOCX;
+        }
+        throw new BadRequestException("Invalid CV file type. Only PDF and DOCX are allowed.");
     }
 
     private CvFileResponse mapToResponse(CvFile cvFile) {
@@ -81,7 +85,7 @@ public class CvFileServiceImpl implements CvFileService {
                 .source(cvFile.getSource())
                 .isPrimary(cvFile.getIsPrimary())
                 .createdAt(cvFile.getCreatedAt())
-                .downloadUrl("/api/candidate/profile/cv-files/" + cvFile.getId() + "/download")
+                .downloadUrl(ApiPaths.CANDIDATE_PROFILE + "/cv-files/" + cvFile.getId() + "/download")
                 .build();
     }
 
@@ -92,11 +96,11 @@ public class CvFileServiceImpl implements CvFileService {
     public CvFileResponse uploadCv(MultipartFile file, CvSource source) {
         CandidateProfile profile = getMyProfile();
 
-        // Resolve file type from content type
-        CvFileType fileType = resolveFileType(file.getContentType());
-
-        // Store file on disk via FileStorageService (validates size & type)
+        // Store file on disk via FileStorageService (validates size, magic bytes & enforces pdf/docx extension)
         String relativePath = fileStorageService.storeDocument(file, CV_UPLOAD_DIR);
+
+        // Derive CvFileType from validated stored file extension
+        CvFileType fileType = resolveFileTypeFromPath(relativePath);
 
         // Original filename
         String originalFilename = StringUtils.cleanPath(
@@ -189,12 +193,15 @@ public class CvFileServiceImpl implements CvFileService {
             throw new BadRequestException("Cannot delete the primary CV. Please set another CV as primary first.");
         }
 
-        // Delete file from disk
-        fileStorageService.deleteFile(cvFile.getFilePath());
+        String filePath = cvFile.getFilePath();
 
-        // Delete DB record
+        // Delete DB record first so FK violations don't leave a broken row with a deleted physical file
         cvFileRepository.delete(cvFile);
-        log.info("Deleted CV {} (file: {})", id, cvFile.getFilePath());
+        cvFileRepository.flush();
+
+        // Delete file from disk
+        fileStorageService.deleteFile(filePath);
+        log.info("Deleted CV {} (file: {})", id, filePath);
     }
 
     // ─── Download ──────────────────────────────────────────────

@@ -24,13 +24,26 @@ public class WebConfig implements WebMvcConfigurer {
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(authRateLimitInterceptor)
-                .addPathPatterns("/api/v1/auth/login", "/api/v1/auth/register");
+                .addPathPatterns(
+                        "/api/v1/auth/login",
+                        "/api/v1/auth/register",
+                        "/api/v1/auth/forgot-password",
+                        "/api/v1/auth/reset-password",
+                        "/api/v1/auth/oauth/exchange");
     }
 
     @Override
     public void addResourceHandlers(ResourceHandlerRegistry registry) {
         String absolutePath = Paths.get(uploadDir).toAbsolutePath().normalize().toUri().toString();
-        registry.addResourceHandler("/uploads/**")
-                .addResourceLocations(absolutePath);
+        if (!absolutePath.endsWith("/")) {
+            absolutePath += "/";
+        }
+        // Expose ONLY public static asset subdirectories; never expose cv/ or onboarding_docs/
+        registry.addResourceHandler("/uploads/avatars/**")
+                .addResourceLocations(absolutePath + "avatars/");
+        registry.addResourceHandler("/uploads/logos/**")
+                .addResourceLocations(absolutePath + "logos/");
+        registry.addResourceHandler("/uploads/covers/**")
+                .addResourceLocations(absolutePath + "covers/");
     }
 }

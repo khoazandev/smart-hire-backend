@@ -1,6 +1,7 @@
 package com.smarthire.backend.features.application.service;
 
 import com.smarthire.backend.core.exception.BadRequestException;
+import com.smarthire.backend.core.exception.ForbiddenException;
 import com.smarthire.backend.core.exception.ResourceNotFoundException;
 import com.smarthire.backend.core.security.SecurityUtils;
 import com.smarthire.backend.features.application.dto.ApplyJobRequest;
@@ -23,7 +24,10 @@ import com.smarthire.backend.features.notification.dto.CreateNotificationRequest
 import com.smarthire.backend.features.notification.service.NotificationService;
 import com.smarthire.backend.features.notification.service.RealtimeEventService;
 import com.smarthire.backend.infrastructure.ai.service.AiService;
+import com.smarthire.backend.shared.constants.ApiPaths;
 import com.smarthire.backend.shared.enums.ApplicationStage;
+import com.smarthire.backend.shared.enums.JobStatus;
+import com.smarthire.backend.shared.enums.Role;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -57,15 +61,22 @@ public class ApplicationServiceImpl implements ApplicationService {
                 .orElseThrow(() -> new BadRequestException(
                         "Bạn cần tạo hồ sơ ứng viên trước khi ứng tuyển"));
 
-        // 2. Validate job exists
+        // 2. Validate job exists and is open
         Job job = jobRepository.findById(request.getJobId())
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "Job not found with id: " + request.getJobId()));
+        if (job.getStatus() != JobStatus.OPEN) {
+            throw new BadRequestException("Tin tuyển dụng này hiện không mở nhận hồ sơ");
+        }
 
-        // 2b. Validate CV File
+        // 2b. Validate CV File exists and belongs to current candidate
         CvFile cvFile = cvFileRepository.findById(request.getCvFileId())
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "CV not found with id: " + request.getCvFileId()));
+        if (cvFile.getCandidateProfile() == null
+                || !cvFile.getCandidateProfile().getId().equals(profile.getId())) {
+            throw new ForbiddenException("Bạn không có quyền sử dụng CV này để ứng tuyển");
+        }
 
         // 3. Check duplicate application
         if (applicationRepository.existsByJobIdAndCandidateProfileId(
@@ -126,8 +137,9 @@ public class ApplicationServiceImpl implements ApplicationService {
         // Verify ownership
         CandidateProfile profile = candidateProfileRepository.findByUserId(currentUser.getId())
                 .orElseThrow(() -> new BadRequestException("Candidate profile not found"));
-        if (!app.getCandidateProfile().getId().equals(profile.getId())) {
-            throw new BadRequestException("Bạn không có quyền rút đơn này");
+        if (app.getCandidateProfile() == null
+                || !app.getCandidateProfile().getId().equals(profile.getId())) {
+            throw new ForbiddenException("Bạn không có quyền rút đơn này");
         }
 
         // Only allow withdraw if still in APPLIED stage
@@ -147,12 +159,17 @@ public class ApplicationServiceImpl implements ApplicationService {
     @Transactional(readOnly = true)
     public ApplicationResponse getApplicationById(Long id) {
         Application app = findOrThrow(id);
+        verifyCanReadApplication(app);
         return toResponse(app);
     }
 
     @Override
     @Transactional(readOnly = true)
     public List<ApplicationResponse> getApplicationsByJob(Long jobId, String stage) {
+        Job job = jobRepository.findById(jobId)
+                .orElseThrow(() -> new ResourceNotFoundException("Job not found with id: " + jobId));
+        verifyJobOwnerOrAdmin(job);
+
         List<Application> apps;
         if (stage != null && !stage.isBlank()) {
             ApplicationStage stageEnum = parseStage(stage);
@@ -168,6 +185,7 @@ public class ApplicationServiceImpl implements ApplicationService {
     public ApplicationResponse changeStage(Long applicationId, ChangeStageRequest request) {
         User currentUser = SecurityUtils.getCurrentUser();
         Application app = findOrThrow(applicationId);
+        verifyJobOwnerOrAdmin(app.getJob());
 
         ApplicationStage newStage = parseStage(request.getStage());
         ApplicationStage oldStage = app.getStage();
@@ -212,6 +230,37 @@ public class ApplicationServiceImpl implements ApplicationService {
     }
 
     // ── Helpers ──
+
+    private void verifyJobOwnerOrAdmin(Job job) {
+        User currentUser = SecurityUtils.getCurrentUser();
+        if (currentUser.getRole() == Role.ADMIN) {
+            return;
+        }
+        if (currentUser.getRole() != Role.HR) {
+            throw new ForbiddenException("Only HR or ADMIN owning this job can manage its applications");
+        }
+        boolean isJobCreator = job != null && job.getCreatedBy() != null
+                && job.getCreatedBy().getId().equals(currentUser.getId());
+        boolean isCompanyOwner = job != null && job.getCompany() != null && job.getCompany().getCreatedBy() != null
+                && job.getCompany().getCreatedBy().getId().equals(currentUser.getId());
+        if (!isJobCreator && !isCompanyOwner) {
+            throw new ForbiddenException("You do not have permission to manage applications for this job");
+        }
+    }
+
+    private void verifyCanReadApplication(Application app) {
+        User currentUser = SecurityUtils.getCurrentUser();
+        if (currentUser.getRole() == Role.ADMIN) {
+            return;
+        }
+        boolean isCandidate = app.getCandidateProfile() != null
+                && app.getCandidateProfile().getUser() != null
+                && app.getCandidateProfile().getUser().getId().equals(currentUser.getId());
+        if (isCandidate) {
+            return;
+        }
+        verifyJobOwnerOrAdmin(app.getJob());
+    }
 
     private Application findOrThrow(Long id) {
         return applicationRepository.findById(id)
@@ -272,7 +321,9 @@ public class ApplicationServiceImpl implements ApplicationService {
                 .appliedAt(app.getAppliedAt())
                 .updatedAt(app.getUpdatedAt())
                 .cvFileName(app.getCvFile() != null ? app.getCvFile().getFileName() : null)
-                .cvFileUrl(app.getCvFile() != null ? app.getCvFile().getFilePath() : null)
+                .cvFileUrl(app.getCvFile() != null
+                        ? ApiPaths.CANDIDATE_PROFILE + "/cv-files/" + app.getCvFile().getId() + "/download"
+                        : null)
                 .build();
     }
 }

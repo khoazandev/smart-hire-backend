@@ -1,8 +1,9 @@
 package com.smarthire.backend.features.onboarding.service;
 
 import com.smarthire.backend.core.exception.BadRequestException;
+import com.smarthire.backend.core.exception.ForbiddenException;
 import com.smarthire.backend.core.exception.ResourceNotFoundException;
-import com.smarthire.backend.core.exception.UnauthorizedException;
+import com.smarthire.backend.core.security.CustomUserDetails;
 import com.smarthire.backend.features.application.entity.Application;
 import com.smarthire.backend.features.application.repository.ApplicationRepository;
 import com.smarthire.backend.features.candidate.entity.CandidateProfile;
@@ -15,9 +16,12 @@ import com.smarthire.backend.features.onboarding.repository.OnboardingDocumentRe
 import com.smarthire.backend.infrastructure.ai.service.AiService;
 import com.smarthire.backend.infrastructure.storage.FileStorageService;
 import com.smarthire.backend.shared.enums.ApplicationStage;
+import com.smarthire.backend.shared.enums.Role;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.io.Resource;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
@@ -79,7 +83,7 @@ public class OnboardingDocumentServiceImpl implements OnboardingDocumentService 
                     }
                 } else {
                     status = VerificationStatus.VERIFIED;
-                    aiFeedback = "Không xác nhận được tên chính sác qua OCR, nhưng hình ảnh CCCD hợp lệ.";
+                    aiFeedback = "Không xác nhận được tên chính xác qua OCR, nhưng hình ảnh CCCD hợp lệ.";
                 }
             }
         }
@@ -90,10 +94,14 @@ public class OnboardingDocumentServiceImpl implements OnboardingDocumentService 
                 .filter(d -> d.getDocumentType() == type)
                 .collect(Collectors.toList());
 
+        List<String> obsoleteFilePaths = new java.util.ArrayList<>();
         OnboardingDocument document;
         if (!existingDocs.isEmpty()) {
             // Cập nhật bản ghi đã có để tránh sinh ra trùng lặp (duplication)
             document = existingDocs.get(0);
+            if (document.getFilePath() != null && !document.getFilePath().equals(relativePath)) {
+                obsoleteFilePaths.add(document.getFilePath());
+            }
             document.setFilePath(relativePath);
             document.setStatus(status);
             document.setAiFeedback(aiFeedback);
@@ -101,7 +109,11 @@ public class OnboardingDocumentServiceImpl implements OnboardingDocumentService 
             // Xóa các bản ghi thừa nếu bị trùng lặp do lỗi trước đây
             if (existingDocs.size() > 1) {
                 for (int i = 1; i < existingDocs.size(); i++) {
-                    onboardingDocumentRepository.delete(existingDocs.get(i));
+                    OnboardingDocument dup = existingDocs.get(i);
+                    if (dup.getFilePath() != null && !dup.getFilePath().equals(relativePath)) {
+                        obsoleteFilePaths.add(dup.getFilePath());
+                    }
+                    onboardingDocumentRepository.delete(dup);
                 }
             }
         } else {
@@ -116,6 +128,7 @@ public class OnboardingDocumentServiceImpl implements OnboardingDocumentService 
         }
 
         document = onboardingDocumentRepository.save(document);
+        obsoleteFilePaths.forEach(fileStorageService::deleteFile);
 
         return mapToResponse(document);
     }
@@ -144,7 +157,7 @@ public class OnboardingDocumentServiceImpl implements OnboardingDocumentService 
         Path filePath = fileStorageService.getFilePath(doc.getFilePath());
         try {
             Resource resource = new org.springframework.core.io.UrlResource(filePath.toUri());
-            if (resource.exists() || resource.isReadable()) {
+            if (resource.exists() && resource.isReadable()) {
                 return resource;
             } else {
                 log.error("File not found on disk: {}", filePath);
@@ -163,12 +176,16 @@ public class OnboardingDocumentServiceImpl implements OnboardingDocumentService 
 
         Application application = doc.getApplication();
         
-        // Chỉ duyệt được nếu HRUserId là người tạo Company (owner)
-        boolean isHrOwner = application.getJob().getCompany().getCreatedBy() != null
-                          && application.getJob().getCompany().getCreatedBy().getId().equals(hrUserId);
-                          
-        if (!isHrOwner) {
-            throw new UnauthorizedException("Chỉ chủ doanh nghiệp phòng ban này mới được duyệt hồ sơ");
+        // Chỉ duyệt được nếu là ADMIN hoặc HR sở hữu job/company
+        boolean isAdmin = isCurrentUserAdmin();
+        boolean isJobCreator = application.getJob() != null && application.getJob().getCreatedBy() != null
+                && application.getJob().getCreatedBy().getId().equals(hrUserId);
+        boolean isCompanyOwner = application.getJob() != null && application.getJob().getCompany() != null
+                && application.getJob().getCompany().getCreatedBy() != null
+                && application.getJob().getCompany().getCreatedBy().getId().equals(hrUserId);
+
+        if (!isAdmin && !isJobCreator && !isCompanyOwner) {
+            throw new ForbiddenException("Chỉ chủ doanh nghiệp phòng ban này mới được duyệt hồ sơ");
         }
         
         doc.setStatus(status);
@@ -188,21 +205,33 @@ public class OnboardingDocumentServiceImpl implements OnboardingDocumentService 
         Application application = applicationRepository.findById(applicationId)
                 .orElseThrow(() -> new ResourceNotFoundException("Application", applicationId));
                 
-        // Kiểm tra quyền. Chỉ ứng viên của đơn đó, hoặc HR sở hữu job đó mới được xem/upload.
+        // Kiểm tra quyền. Chỉ ứng viên của đơn đó, HR sở hữu job/company đó, hoặc ADMIN mới được xem/upload/tải.
+        if (isCurrentUserAdmin()) {
+            return application;
+        }
         CandidateProfile cp = application.getCandidateProfile();
         boolean isCandidate = cp != null && cp.getUser() != null && cp.getUser().getId().equals(userId);
-        
-        boolean isHrOwner = false;
-        if (application.getJob() != null && application.getJob().getCompany() != null && application.getJob().getCompany().getCreatedBy() != null) {
-            isHrOwner = application.getJob().getCompany().getCreatedBy().getId().equals(userId);
+
+        boolean isJobCreator = application.getJob() != null && application.getJob().getCreatedBy() != null
+                && application.getJob().getCreatedBy().getId().equals(userId);
+        boolean isCompanyOwner = application.getJob() != null && application.getJob().getCompany() != null
+                && application.getJob().getCompany().getCreatedBy() != null
+                && application.getJob().getCompany().getCreatedBy().getId().equals(userId);
+
+        if (!isCandidate && !isJobCreator && !isCompanyOwner) {
+            log.warn("Access denied for user {} to application {}. Roles: candidate={}, hr={}", userId, applicationId, isCandidate, isJobCreator || isCompanyOwner);
+            throw new ForbiddenException("Bạn không có quyền truy cập hồ sơ của đơn ứng tuyển này");
         }
-                          
-        if (!isCandidate && !isHrOwner) {
-            log.warn("Access denied for user {} to application {}. Roles: candidate={}, hr={}", userId, applicationId, isCandidate, isHrOwner);
-            throw new UnauthorizedException("Bạn không có quyền truy cập hồ sơ của đơn ứng tuyển này");
-        }
-        
+
         return application;
+    }
+
+    private boolean isCurrentUserAdmin() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null && auth.getPrincipal() instanceof CustomUserDetails details) {
+            return details.getUser() != null && details.getUser().getRole() == Role.ADMIN;
+        }
+        return false;
     }
     
     // Fuzzy match cơ bản kiểm tra sự trùng khớp của tên (cực kỳ hữu ích để chống giả mạo profile)

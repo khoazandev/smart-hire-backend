@@ -11,14 +11,21 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.core.io.Resource;
 import org.springframework.data.domain.Pageable;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 @RestController
 @RequestMapping(ApiPaths.BASE + "/employer/jobs")
+@PreAuthorize("hasAnyRole('HR', 'ADMIN')")
 @RequiredArgsConstructor
 @Tag(name = "Employer Applications", description = "APIs for Employer to manage and view applicants with AI Analysis")
 public class EmployerApplicationController {
@@ -52,6 +59,30 @@ public class EmployerApplicationController {
             @PathVariable Long applicantId) {
         Long employerId = SecurityUtils.getCurrentUserId();
         return ResponseEntity.ok(ApiResponse.success(employerApplicationService.getApplicantDetail(jobId, applicantId, employerId)));
+    }
+
+    @GetMapping("/{jobId}/applicants/{applicantId}/cv")
+    @Operation(summary = "Download applicant CV", description = "Authenticated CV download for job-owning HR/ADMIN")
+    public ResponseEntity<Resource> downloadApplicantCv(
+            @PathVariable Long jobId,
+            @PathVariable Long applicantId) {
+        Long employerId = SecurityUtils.getCurrentUserId();
+        Resource resource = employerApplicationService.downloadApplicantCv(jobId, applicantId, employerId);
+        String filename = resource.getFilename() != null ? resource.getFilename() : "cv";
+
+        MediaType mediaType = filename.toLowerCase().endsWith(".pdf")
+                ? MediaType.APPLICATION_PDF
+                : MediaType.APPLICATION_OCTET_STREAM;
+
+        ContentDisposition contentDisposition = ContentDisposition.attachment()
+                .filename(filename, StandardCharsets.UTF_8)
+                .build();
+
+        return ResponseEntity.ok()
+                .contentType(mediaType)
+                .header(HttpHeaders.CONTENT_DISPOSITION, contentDisposition.toString())
+                .header("X-Content-Type-Options", "nosniff")
+                .body(resource);
     }
 
     @PatchMapping("/{jobId}/applicants/{applicantId}/stage")

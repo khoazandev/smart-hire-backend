@@ -1,5 +1,6 @@
 package com.smarthire.backend.features.dashboard.service;
 
+import com.smarthire.backend.core.exception.ForbiddenException;
 import com.smarthire.backend.core.exception.ResourceNotFoundException;
 import com.smarthire.backend.core.security.SecurityUtils;
 import com.smarthire.backend.features.application.entity.Application;
@@ -11,6 +12,7 @@ import com.smarthire.backend.features.job.entity.Job;
 import com.smarthire.backend.features.job.repository.JobRepository;
 import com.smarthire.backend.shared.enums.ApplicationStage;
 import com.smarthire.backend.shared.enums.JobStatus;
+import com.smarthire.backend.shared.enums.Role;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.PageRequest;
@@ -95,6 +97,12 @@ public class HrDashboardServiceImpl implements HrDashboardService {
     public JobDashboardResponse getJobStats(Long jobId) {
         Job job = jobRepository.findById(jobId)
                 .orElseThrow(() -> new ResourceNotFoundException("Job not found with id: " + jobId));
+
+        Long currentUserId = SecurityUtils.getCurrentUserId();
+        boolean isOwner = job.getCreatedBy() != null && job.getCreatedBy().getId().equals(currentUserId);
+        if (!SecurityUtils.hasRole(Role.ADMIN) && !isOwner) {
+            throw new ForbiddenException("You do not have permission to view stats for this job");
+        }
 
         List<Application> apps = applicationRepository.findByJobIdOrderByAppliedAtDesc(jobId);
         long totalApplications = apps.size();

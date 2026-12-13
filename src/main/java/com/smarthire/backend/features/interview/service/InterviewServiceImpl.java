@@ -14,12 +14,15 @@ import com.smarthire.backend.features.interview.dto.InterviewResponse;
 import com.smarthire.backend.features.interview.dto.UpdateInterviewRequest;
 import com.smarthire.backend.features.interview.entity.InterviewRoom;
 import com.smarthire.backend.features.interview.repository.InterviewRoomRepository;
+import com.smarthire.backend.infrastructure.ai.service.AiService;
 import com.smarthire.backend.shared.enums.InterviewStatus;
+import com.smarthire.backend.shared.enums.Role;
 import com.smarthire.backend.shared.service.EmailService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.util.HtmlUtils;
 
 import java.time.format.DateTimeFormatter;
 import java.util.List;
@@ -34,6 +37,7 @@ public class InterviewServiceImpl implements InterviewService {
     private final ApplicationRepository applicationRepository;
     private final CandidateProfileRepository candidateProfileRepository;
     private final EmailService emailService;
+    private final AiService aiService;
 
     @Override
     @Transactional
@@ -41,6 +45,8 @@ public class InterviewServiceImpl implements InterviewService {
         User currentUser = SecurityUtils.getCurrentUser();
         Application application = applicationRepository.findById(request.getApplicationId())
                 .orElseThrow(() -> new ResourceNotFoundException("Application not found with id: " + request.getApplicationId()));
+
+        verifyJobOwnerOrAdmin(application, currentUser);
 
         String roomCode = UUID.randomUUID().toString().substring(0, 8).toUpperCase();
 
@@ -75,15 +81,18 @@ public class InterviewServiceImpl implements InterviewService {
             }
 
             String email        = profile.getUser().getEmail();
-            String candidateName = profile.getUser().getFullName() != null ? profile.getUser().getFullName() : "ứng viên";
-            String jobTitle     = application.getJob().getTitle();
-            String companyName  = application.getJob().getCompany() != null ? application.getJob().getCompany().getName() : "Công ty";
+            String candidateName = HtmlUtils.htmlEscape(profile.getUser().getFullName() != null ? profile.getUser().getFullName() : "ứng viên");
+            String jobTitleRaw  = application.getJob().getTitle();
+            String jobTitle     = HtmlUtils.htmlEscape(jobTitleRaw != null ? jobTitleRaw : "");
+            String companyName  = HtmlUtils.htmlEscape(application.getJob().getCompany() != null ? application.getJob().getCompany().getName() : "Công ty");
+            String safeRoomName = HtmlUtils.htmlEscape(room.getRoomName() != null ? room.getRoomName() : "");
 
             String scheduledTime = room.getScheduledAt() != null
                     ? room.getScheduledAt().format(DateTimeFormatter.ofPattern("HH:mm, EEEE dd/MM/yyyy", new java.util.Locale("vi", "VN")))
                     : "Sẽ được thông báo sau";
 
             String meetingUrl = room.getMeetingUrl();
+            String safeMeetingUrl = meetingUrl != null ? HtmlUtils.htmlEscape(meetingUrl) : null;
 
             // Detect interview type from meetingUrl
             String interviewTypeBadge;
@@ -91,17 +100,17 @@ public class InterviewServiceImpl implements InterviewService {
             if (meetingUrl != null && meetingUrl.startsWith("https://meet.google.com")) {
                 interviewTypeBadge = "🖥️ Online (Google Meet)";
                 locationRow = "<tr><td style=\"padding:8px;color:#666;\">Link họp:</td>"
-                        + "<td style=\"padding:8px;\"><a href=\"" + meetingUrl + "\" style=\"color:#22c55e;\">" + meetingUrl + "</a></td></tr>";
+                        + "<td style=\"padding:8px;\"><a href=\"" + safeMeetingUrl + "\" style=\"color:#22c55e;\">" + safeMeetingUrl + "</a></td></tr>";
             } else if (meetingUrl != null && !meetingUrl.isBlank()) {
                 interviewTypeBadge = "📍 Phỏng vấn trực tiếp";
                 locationRow = "<tr><td style=\"padding:8px;color:#666;\">Địa điểm:</td>"
-                        + "<td style=\"padding:8px;font-weight:bold;\">" + meetingUrl + "</td></tr>";
+                        + "<td style=\"padding:8px;font-weight:bold;\">" + safeMeetingUrl + "</td></tr>";
             } else {
                 interviewTypeBadge = "📞 Phỏng vấn qua điện thoại";
                 locationRow = "";
             }
 
-            String subject = "[SmartHire] 📅 Thư mời phỏng vấn — " + jobTitle;
+            String subject = "[SmartHire] 📅 Thư mời phỏng vấn — " + jobTitleRaw;
             String body = """
                     <!DOCTYPE html>
                     <html lang="vi">
@@ -167,7 +176,7 @@ public class InterviewServiceImpl implements InterviewService {
                     candidateName,
                     jobTitle,
                     companyName,
-                    room.getRoomName(),
+                    safeRoomName,
                     interviewTypeBadge,
                     scheduledTime,
                     room.getDurationMinutes(),
@@ -184,12 +193,17 @@ public class InterviewServiceImpl implements InterviewService {
     @Override
     @Transactional(readOnly = true)
     public InterviewResponse getInterviewById(Long id) {
-        return toResponse(findOrThrow(id));
+        InterviewRoom room = findOrThrow(id);
+        verifyCanReadInterview(room);
+        return toResponse(room);
     }
 
     @Override
     @Transactional(readOnly = true)
     public List<InterviewResponse> getInterviewsByApplication(Long applicationId) {
+        Application application = applicationRepository.findById(applicationId)
+                .orElseThrow(() -> new ResourceNotFoundException("Application not found with id: " + applicationId));
+        verifyCanReadApplication(application);
         return interviewRoomRepository.findByApplicationIdOrderByScheduledAtDesc(applicationId)
                 .stream().map(this::toResponse).toList();
     }
@@ -225,6 +239,10 @@ public class InterviewServiceImpl implements InterviewService {
         InterviewRoom room = findOrThrow(id);
         checkOwnership(room);
 
+        if (status == null || status.isBlank()) {
+            throw new BadRequestException("Status is required. Must be: SCHEDULED, IN_PROGRESS, COMPLETED, CANCELLED");
+        }
+
         InterviewStatus newStatus;
         try {
             newStatus = InterviewStatus.valueOf(status.toUpperCase());
@@ -247,6 +265,16 @@ public class InterviewServiceImpl implements InterviewService {
         log.info("Interview room deleted: {}", room.getRoomName());
     }
 
+    @Override
+    @Transactional(readOnly = true)
+    public String generateQuestions(Long applicationId) {
+        User currentUser = SecurityUtils.getCurrentUser();
+        Application application = applicationRepository.findById(applicationId)
+                .orElseThrow(() -> new ResourceNotFoundException("Application", applicationId));
+        verifyJobOwnerOrAdmin(application, currentUser);
+        return aiService.generateInterviewQuestions(application);
+    }
+
     // ── Helpers ──
 
     private InterviewRoom findOrThrow(Long id) {
@@ -256,9 +284,58 @@ public class InterviewServiceImpl implements InterviewService {
 
     private void checkOwnership(InterviewRoom room) {
         User currentUser = SecurityUtils.getCurrentUser();
-        if (!room.getCreatedBy().getId().equals(currentUser.getId())) {
+        if (currentUser.getRole() == Role.ADMIN) {
+            return;
+        }
+        if (currentUser.getRole() != Role.HR) {
+            throw new ForbiddenException("Only HR or ADMIN owning this job can manage interviews");
+        }
+        if (room.getApplication() != null) {
+            verifyJobOwnerOrAdmin(room.getApplication(), currentUser);
+            return;
+        }
+        if (room.getCreatedBy() == null || !room.getCreatedBy().getId().equals(currentUser.getId())) {
             throw new ForbiddenException("You do not have permission to modify this interview room");
         }
+    }
+
+    private void verifyJobOwnerOrAdmin(Application application, User currentUser) {
+        if (currentUser.getRole() == Role.ADMIN) {
+            return;
+        }
+        if (currentUser.getRole() != Role.HR) {
+            throw new ForbiddenException("Only HR or ADMIN owning this job can manage interviews");
+        }
+        boolean isJobCreator = application.getJob() != null && application.getJob().getCreatedBy() != null
+                && application.getJob().getCreatedBy().getId().equals(currentUser.getId());
+        boolean isCompanyOwner = application.getJob() != null && application.getJob().getCompany() != null
+                && application.getJob().getCompany().getCreatedBy() != null
+                && application.getJob().getCompany().getCreatedBy().getId().equals(currentUser.getId());
+        if (!isJobCreator && !isCompanyOwner) {
+            throw new ForbiddenException("You do not have permission to manage interviews for this application");
+        }
+    }
+
+    private void verifyCanReadInterview(InterviewRoom room) {
+        User currentUser = SecurityUtils.getCurrentUser();
+        if (currentUser.getRole() == Role.ADMIN || room.getCreatedBy().getId().equals(currentUser.getId())) {
+            return;
+        }
+        verifyCanReadApplication(room.getApplication());
+    }
+
+    private void verifyCanReadApplication(Application application) {
+        User currentUser = SecurityUtils.getCurrentUser();
+        if (currentUser.getRole() == Role.ADMIN) {
+            return;
+        }
+        boolean isCandidate = application.getCandidateProfile() != null
+                && application.getCandidateProfile().getUser() != null
+                && application.getCandidateProfile().getUser().getId().equals(currentUser.getId());
+        if (isCandidate) {
+            return;
+        }
+        verifyJobOwnerOrAdmin(application, currentUser);
     }
 
     private InterviewResponse toResponse(InterviewRoom room) {

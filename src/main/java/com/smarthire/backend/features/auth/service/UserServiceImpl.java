@@ -51,15 +51,16 @@ public class UserServiceImpl implements UserService {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new ResourceNotFoundException("User", userId));
 
-        // Xóa avatar cũ nếu có
-        if (user.getAvatarUrl() != null) {
-            fileStorageService.deleteFile(user.getAvatarUrl());
-        }
+        String oldAvatarUrl = user.getAvatarUrl();
 
-        // Lưu avatar mới
+        // Lưu avatar mới trước khi xóa avatar cũ để tránh mất ảnh nếu upload thất bại
         String relativePath = fileStorageService.storeImage(file, "avatars");
         user.setAvatarUrl(relativePath);
         user = userRepository.save(user);
+
+        if (oldAvatarUrl != null && !oldAvatarUrl.isBlank()) {
+            fileStorageService.deleteFile(oldAvatarUrl);
+        }
 
         return toProfileResponse(user);
     }

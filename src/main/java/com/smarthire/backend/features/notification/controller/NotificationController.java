@@ -29,8 +29,10 @@ public class NotificationController {
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
 
+        int safePage = Math.max(0, page);
+        int safeSize = Math.min(Math.max(1, size), 100);
         Long userId = SecurityUtils.getCurrentUserId();
-        Page<NotificationResponse> notifications = notificationService.getNotifications(userId, PageRequest.of(page, size));
+        Page<NotificationResponse> notifications = notificationService.getNotifications(userId, PageRequest.of(safePage, safeSize));
         return ResponseEntity.ok(ApiResponse.success(notifications));
     }
 

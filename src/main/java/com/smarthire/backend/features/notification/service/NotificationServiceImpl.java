@@ -1,5 +1,7 @@
 package com.smarthire.backend.features.notification.service;
 
+import com.smarthire.backend.core.exception.ForbiddenException;
+import com.smarthire.backend.core.exception.ResourceNotFoundException;
 import com.smarthire.backend.features.notification.dto.CreateNotificationRequest;
 import com.smarthire.backend.features.notification.dto.NotificationResponse;
 import com.smarthire.backend.features.notification.entity.Notification;
@@ -61,10 +63,10 @@ public class NotificationServiceImpl implements NotificationService {
     @Transactional
     public void markAsRead(Long notificationId, Long userId) {
         Notification notification = notificationRepository.findById(notificationId)
-                .orElseThrow(() -> new RuntimeException("Notification not found: " + notificationId));
+                .orElseThrow(() -> new ResourceNotFoundException("Notification", notificationId));
 
         if (!notification.getUserId().equals(userId)) {
-            throw new RuntimeException("Access denied: notification does not belong to user");
+            throw new ForbiddenException("Access denied: notification does not belong to user");
         }
 
         notification.setIsRead(true);

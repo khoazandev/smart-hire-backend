@@ -9,6 +9,7 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
+import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -17,6 +18,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 @RestController
@@ -63,23 +65,23 @@ public class CvFileController {
     }
 
     @GetMapping("/{id}/download")
-    @Operation(summary = "Download CV", description = "Downloads the CV file (Inline for PDFs)")
+    @Operation(summary = "Download CV", description = "Downloads the CV file as attachment with nosniff header")
     public ResponseEntity<Resource> downloadCvFile(@PathVariable Long id) {
         Resource resource = cvFileService.downloadCvFile(id);
-        String filename = resource.getFilename();
-        
-        // Use inline for PDFs so browsers/iframes can preview them directly
-        String disposition = (filename != null && filename.toLowerCase().endsWith(".pdf")) 
-                ? "inline" 
-                : "attachment";
-                
-        MediaType mediaType = (filename != null && filename.toLowerCase().endsWith(".pdf"))
+        String filename = resource.getFilename() != null ? resource.getFilename() : "cv";
+
+        MediaType mediaType = filename.toLowerCase().endsWith(".pdf")
                 ? MediaType.APPLICATION_PDF
                 : MediaType.APPLICATION_OCTET_STREAM;
 
+        ContentDisposition contentDisposition = ContentDisposition.attachment()
+                .filename(filename, StandardCharsets.UTF_8)
+                .build();
+
         return ResponseEntity.ok()
                 .contentType(mediaType)
-                .header(HttpHeaders.CONTENT_DISPOSITION, disposition + "; filename=\"" + filename + "\"")
+                .header(HttpHeaders.CONTENT_DISPOSITION, contentDisposition.toString())
+                .header("X-Content-Type-Options", "nosniff")
                 .body(resource);
     }
 }

@@ -21,4 +21,6 @@ public interface InterviewService {
     InterviewResponse changeStatus(Long id, String status);
 
     void deleteInterview(Long id);
+
+    String generateQuestions(Long applicationId);
 }

@@ -52,7 +52,7 @@ public class EmailServiceImpl implements EmailService {
             helper.setText(htmlBody, true);
             mailSender.send(mimeMessage);
             log.info("HTML email sent to {} with subject '{}'", to, subject);
-        } catch (MessagingException e) {
+        } catch (Exception e) {
             log.error("Failed to send HTML email to {}: {}", to, e.getMessage(), e);
         }
     }

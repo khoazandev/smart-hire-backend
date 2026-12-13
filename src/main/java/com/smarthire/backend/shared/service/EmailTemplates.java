@@ -1,5 +1,7 @@
 package com.smarthire.backend.shared.service;
 
+import org.springframework.web.util.HtmlUtils;
+
 /**
  * Static HTML email templates for the SmartHire application.
  */
@@ -9,6 +11,8 @@ public final class EmailTemplates {
     }
 
     public static String buildResetPasswordEmail(String userName, String resetLink) {
+        String safeUserName = HtmlUtils.htmlEscape(userName != null ? userName : "");
+        String safeResetLink = HtmlUtils.htmlEscape(resetLink != null ? resetLink : "");
         return """
                 <!DOCTYPE html>
                 <html lang="vi">
@@ -69,6 +73,6 @@ public final class EmailTemplates {
                   </table>
                 </body>
                 </html>
-                """.formatted(userName, resetLink, resetLink);
+                """.formatted(safeUserName, safeResetLink, safeResetLink);
     }
 }

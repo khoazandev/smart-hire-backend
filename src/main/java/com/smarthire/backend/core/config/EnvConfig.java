@@ -57,10 +57,10 @@ public class EnvConfig implements EnvironmentPostProcessor {
                     }
                 }
                 
-                // Add all env vars to the environment
+                // Add .env vars with lower precedence than system env / CLI args
                 if (!envMap.isEmpty()) {
                     MapPropertySource source = new MapPropertySource("env-file", envMap);
-                    environment.getPropertySources().addFirst(source);
+                    environment.getPropertySources().addLast(source);
                 }
             }
         } catch (IOException e) {

@@ -1,22 +1,26 @@
 package com.smarthire.backend.features.auth.controller;
 
+import com.smarthire.backend.core.exception.BadRequestException;
 import com.smarthire.backend.features.auth.dto.*;
 import com.smarthire.backend.features.auth.service.AuthService;
+import com.smarthire.backend.features.auth.service.OAuthFlowService;
 import com.smarthire.backend.shared.constants.ApiPaths;
 import com.smarthire.backend.shared.dto.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.util.UriComponentsBuilder;
 
+import java.net.URI;
 import java.util.Map;
 
 @RestController
@@ -26,9 +30,16 @@ import java.util.Map;
 public class AuthController {
 
     private final AuthService authService;
+    private final OAuthFlowService oAuthFlowService;
 
-    @org.springframework.beans.factory.annotation.Value("${app.frontend.url:http://localhost:3000}")
+    @Value("${app.frontend.url:}")
     private String frontendUrl;
+
+    @Value("${github.client-id:}")
+    private String githubClientId;
+
+    @Value("${github.redirect-uri:}")
+    private String githubRedirectUri;
 
     @PostMapping("/register")
     @Operation(summary = "Register a new user", description = "Creates a new CANDIDATE or HR account and returns JWT tokens")
@@ -45,21 +56,65 @@ public class AuthController {
         return ResponseEntity.ok(ApiResponse.success("Login successful", response));
     }
 
-    @GetMapping("/github/callback")
-    @Operation(summary = "GitHub OAuth Callback", description = "Handles redirect from GitHub and redirects to frontend")
-    public ResponseEntity<Void> githubCallback(@org.springframework.web.bind.annotation.RequestParam("code") String code) {
-        AuthResponse response = authService.githubLogin(code);
-        
-        // Return 302 Redirect to Frontend's callback handler to set the token inside the browser
-        String redirectUrl = frontendUrl + "/oauth/github-success" 
-                + "?access_token=" + response.getAccessToken() 
-                + "&refresh_token=" + response.getRefreshToken()
-                + "&role=" + response.getRole()
-                + "&onboarded=" + response.getIsOnboarded();
+    @GetMapping("/github")
+    @Operation(summary = "Initiate GitHub OAuth", description = "Sets HttpOnly/SameSite=Lax state cookie and redirects to GitHub authorize URL")
+    public ResponseEntity<Void> githubAuthorize(HttpServletRequest request) {
+        if (githubClientId == null || githubClientId.isBlank()) {
+            throw new BadRequestException("GitHub OAuth is not configured");
+        }
+        String state = oAuthFlowService.generateState();
+        boolean secure = isSecureCookie(request);
+
+        UriComponentsBuilder builder = UriComponentsBuilder
+                .fromUriString("https://github.com/login/oauth/authorize")
+                .queryParam("client_id", githubClientId)
+                .queryParam("scope", "user:email")
+                .queryParam("state", state);
+        if (githubRedirectUri != null && !githubRedirectUri.isBlank()) {
+            builder.queryParam("redirect_uri", githubRedirectUri);
+        }
 
         return ResponseEntity.status(HttpStatus.FOUND)
-                .location(java.net.URI.create(redirectUrl))
+                .header(HttpHeaders.SET_COOKIE, oAuthFlowService.buildStateCookie(state, secure).toString())
+                .location(builder.build(true).toUri())
                 .build();
+    }
+
+    @GetMapping("/github/callback")
+    @Operation(summary = "GitHub OAuth Callback", description = "Verifies OAuth state and redirects to frontend with a short-lived one-time exchange code")
+    public ResponseEntity<Void> githubCallback(
+            @RequestParam("code") String code,
+            @RequestParam(value = "state", required = false) String state,
+            @CookieValue(value = OAuthFlowService.STATE_COOKIE_NAME, required = false) String cookieState,
+            HttpServletRequest request,
+            HttpServletResponse httpResponse) {
+        boolean secure = isSecureCookie(request);
+        httpResponse.addHeader(HttpHeaders.SET_COOKIE, oAuthFlowService.clearStateCookie(secure).toString());
+
+        oAuthFlowService.verifyState(state, cookieState);
+        AuthResponse response = authService.githubLogin(code);
+        String exchangeCode = oAuthFlowService.issueExchangeCode(response);
+
+        String redirectUrl = UriComponentsBuilder.fromUriString(frontendUrl + "/oauth/github-success")
+                .queryParam("code", exchangeCode)
+                .build()
+                .toUriString();
+
+        return ResponseEntity.status(HttpStatus.FOUND)
+                .location(URI.create(redirectUrl))
+                .build();
+    }
+
+    @PostMapping("/oauth/exchange")
+    @Operation(summary = "Exchange one-time OAuth code", description = "Exchanges a short-lived single-use OAuth code for JWT tokens")
+    public ResponseEntity<ApiResponse<AuthResponse>> exchangeOAuthCode(
+            @Valid @RequestBody OAuthExchangeRequest request) {
+        AuthResponse response = oAuthFlowService.exchangeCode(request.getCode());
+        return ResponseEntity.ok(ApiResponse.success("OAuth login successful", response));
+    }
+
+    private boolean isSecureCookie(HttpServletRequest request) {
+        return request.isSecure() || (frontendUrl != null && frontendUrl.startsWith("https://"));
     }
 
     @PostMapping("/refresh-token")

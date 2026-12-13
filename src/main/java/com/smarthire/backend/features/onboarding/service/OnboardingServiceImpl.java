@@ -1,5 +1,6 @@
 package com.smarthire.backend.features.onboarding.service;
 
+import com.smarthire.backend.core.exception.ForbiddenException;
 import com.smarthire.backend.core.exception.ResourceNotFoundException;
 import com.smarthire.backend.core.security.SecurityUtils;
 import com.smarthire.backend.features.auth.entity.User;
@@ -24,6 +25,7 @@ import com.smarthire.backend.infrastructure.ai.service.AiService;
 import com.smarthire.backend.shared.enums.JobLevel;
 import com.smarthire.backend.shared.enums.CvSource;
 import com.smarthire.backend.shared.enums.ParseStatus;
+import com.smarthire.backend.shared.enums.Role;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -85,6 +87,16 @@ public class OnboardingServiceImpl implements OnboardingService {
     public ParseStatusResponse getParseStatus(Long cvFileId) {
         AiCvParsed aiCvParsed = aiCvParsedRepository.findByCvFileId(cvFileId)
                 .orElseThrow(() -> new ResourceNotFoundException("AiCvParsed for CV", cvFileId));
+
+        User currentUser = SecurityUtils.getCurrentUser();
+        Long ownerUserId = aiCvParsed.getCvFile() != null
+                && aiCvParsed.getCvFile().getCandidateProfile() != null
+                && aiCvParsed.getCvFile().getCandidateProfile().getUser() != null
+                ? aiCvParsed.getCvFile().getCandidateProfile().getUser().getId()
+                : null;
+        if (currentUser.getRole() != Role.ADMIN && !currentUser.getId().equals(ownerUserId)) {
+            throw new ForbiddenException("You do not have permission to access this CV parse status");
+        }
 
         // Nếu đã COMPLETED trước đó → trả kết quả từ DB
         if (aiCvParsed.getStatus() == ParseStatus.COMPLETED && aiCvParsed.getParsedData() != null) {

@@ -1,6 +1,8 @@
 package com.smarthire.backend.features.auth.service;
 
 import com.smarthire.backend.core.exception.BadRequestException;
+import com.smarthire.backend.core.exception.ConflictException;
+import com.smarthire.backend.core.exception.ForbiddenException;
 import com.smarthire.backend.core.security.JwtUtil;
 import com.smarthire.backend.core.security.SecurityUtils;
 import com.smarthire.backend.features.auth.dto.*;
@@ -109,6 +111,9 @@ public class AuthServiceImpl implements AuthService {
         refreshTokenRepository.save(storedToken);
 
         User user = storedToken.getUser();
+        if (!Boolean.TRUE.equals(user.getIsActive())) {
+            throw new ForbiddenException("Account is disabled");
+        }
         String accessToken = jwtUtil.generateAccessToken(user.getId(), user.getEmail(), user.getRole().name());
         String newRefreshToken = createRefreshToken(user);
 
@@ -118,11 +123,12 @@ public class AuthServiceImpl implements AuthService {
     @Override
     @Transactional
     public void logout(RefreshTokenRequest request) {
+        Long currentUserId = SecurityUtils.getCurrentUserId();
         RefreshToken storedToken = refreshTokenRepository
                 .findByTokenAndIsRevokedFalse(request.getRefreshToken())
                 .orElse(null);
 
-        if (storedToken != null) {
+        if (storedToken != null && storedToken.getUser().getId().equals(currentUserId)) {
             storedToken.setIsRevoked(true);
             refreshTokenRepository.save(storedToken);
         }
@@ -131,8 +137,12 @@ public class AuthServiceImpl implements AuthService {
     @Override
     @Transactional
     public void forgotPassword(ForgotPasswordRequest request) {
-        User user = userRepository.findByEmail(request.getEmail())
-                .orElseThrow(() -> new BadRequestException("No account found with this email"));
+        User user = userRepository.findByEmail(request.getEmail()).orElse(null);
+        if (user == null || !Boolean.TRUE.equals(user.getIsActive())) {
+            // Silently return to avoid leaking account existence (user enumeration)
+            log.debug("Password reset requested for non-existent or inactive email");
+            return;
+        }
 
         // Hủy tất cả token cũ
         passwordResetTokenRepository.invalidateAllByUserId(user.getId());
@@ -305,47 +315,63 @@ public class AuthServiceImpl implements AuthService {
         String login     = (String) githubUser.get("login");
         String fullName  = githubUser.get("name") != null ? (String) githubUser.get("name") : login;
         String avatarUrl = (String) githubUser.get("avatar_url");
-        String email     = (String) githubUser.get("email");
 
-        log.info("📋 GitHub profile: login={}, githubId={}, name={}, publicEmail={}",
-                login, githubId, fullName, email);
+        log.info("📋 GitHub profile: login={}, githubId={}, name={}", login, githubId, fullName);
 
-        // ── Step 3: Fetch primary verified email if not public ─────────
-        if (email == null || email.isBlank()) {
-            List<Map<String, Object>> emails = restClient.get()
-                    .uri("https://api.github.com/user/emails")
-                    .header("Authorization", "Bearer " + githubAccessToken)
-                    .header("Accept", "application/vnd.github+json")
-                    .retrieve()
-                    .body(List.class);
+        // ── Step 3: Always resolve primary VERIFIED email from /user/emails ──
+        List<Map<String, Object>> emails = restClient.get()
+                .uri("https://api.github.com/user/emails")
+                .header("Authorization", "Bearer " + githubAccessToken)
+                .header("Accept", "application/vnd.github+json")
+                .retrieve()
+                .body(List.class);
 
-            if (emails != null) {
-                log.info("📧 GitHub emails: {}", emails);
-                email = emails.stream()
-                        .filter(e -> Boolean.TRUE.equals(e.get("primary")) && Boolean.TRUE.equals(e.get("verified")))
-                        .map(e -> (String) e.get("email"))
-                        .findFirst()
-                        .orElse(null);
-            }
+        String email = null;
+        if (emails != null) {
+            email = emails.stream()
+                    .filter(e -> Boolean.TRUE.equals(e.get("primary")) && Boolean.TRUE.equals(e.get("verified")))
+                    .map(e -> (String) e.get("email"))
+                    .findFirst()
+                    .orElse(null);
         }
 
         if (email == null || email.isBlank()) {
-            throw new BadRequestException("Could not retrieve a verified email from GitHub.");
+            throw new BadRequestException("Could not retrieve a verified primary email from GitHub.");
         }
 
-        log.info("🔑 GitHub OAuth: resolved email={}, githubId={}, login={}", email, githubId, login);
+        log.info("🔑 GitHub OAuth: resolved verified email for githubId={}, login={}", githubId, login);
 
-        // ── Step 4: Find or create user ───────────────────────────────
-        final String finalEmail = email;
-        User user = userRepository.findByGithubId(githubId)
-                .orElseGet(() -> userRepository.findByEmail(finalEmail).orElse(null));
+        // ── Step 4: Find or create user (refuse auto-linking to unverified local accounts) ──
+        User user = resolveOrCreateGitHubUser(githubId, email, fullName, avatarUrl);
+
+        // ── Step 5: Issue JWT tokens ──────────────────────────────────
+        String accessToken  = jwtUtil.generateAccessToken(user.getId(), user.getEmail(), user.getRole().name());
+        String refreshToken = createRefreshToken(user);
+
+        return buildAuthResponse(user, accessToken, refreshToken);
+    }
+
+    /**
+     * Resolves an existing GitHub-linked user or registers a new GitHub user.
+     * Refuses automatic OAuth linking to an existing unverified LOCAL account to prevent pre-hijacking.
+     */
+    public User resolveOrCreateGitHubUser(String githubId, String verifiedEmail, String fullName, String avatarUrl) {
+        User user = userRepository.findByGithubId(githubId).orElse(null);
 
         if (user == null) {
+            User existingByEmail = userRepository.findByEmail(verifiedEmail).orElse(null);
+            if (existingByEmail != null) {
+                // Local accounts do not have verified email ownership — refuse silent OAuth linking
+                log.warn("Blocked automatic GitHub OAuth linking for existing unverified local email (githubId={})", githubId);
+                throw new ConflictException(
+                        "An account with this email already exists. Please sign in with your email and password.");
+            }
+
             // ── Case A: Brand new user — create CANDIDATE account ─────
             user = User.builder()
-                    .email(finalEmail)
+                    .email(verifiedEmail)
                     .passwordHash(passwordEncoder.encode(UUID.randomUUID().toString()))
-                    .fullName(fullName != null ? fullName : finalEmail.split("@")[0])
+                    .fullName(fullName != null ? fullName : verifiedEmail.split("@")[0])
                     .avatarUrl(avatarUrl)
                     .githubId(githubId)
                     .authProvider(AuthProvider.GITHUB)
@@ -353,24 +379,9 @@ public class AuthServiceImpl implements AuthService {
                     .isActive(true)
                     .build();
             user = userRepository.save(user);
-            log.info("✅ New GitHub user registered: {} (githubId={})", finalEmail, githubId);
-
-        } else if (user.getGithubId() == null) {
-            // ── Case B: Email exists (LOCAL account) — link GitHub ─────
-            user.setGithubId(githubId);
-            user.setAuthProvider(AuthProvider.GITHUB);
-            // Sync profile info from GitHub
-            if (avatarUrl != null) {
-                user.setAvatarUrl(avatarUrl);
-            }
-            if (fullName != null && (user.getFullName() == null || user.getFullName().isBlank())) {
-                user.setFullName(fullName);
-            }
-            user = userRepository.save(user);
-            log.info("🔗 GitHub linked to existing LOCAL account: {} (githubId={})", finalEmail, githubId);
-
+            log.info("✅ New GitHub user registered: githubId={}", githubId);
         } else {
-            // ── Case C: Returning GitHub user — sync latest info ───────
+            // ── Case B: Returning GitHub user — sync latest info ───────
             boolean updated = false;
             if (avatarUrl != null && !avatarUrl.equals(user.getAvatarUrl())) {
                 user.setAvatarUrl(avatarUrl);
@@ -382,17 +393,16 @@ public class AuthServiceImpl implements AuthService {
             }
             if (updated) {
                 user = userRepository.save(user);
-                log.info("🔄 GitHub user profile synced: {} (githubId={})", finalEmail, githubId);
+                log.info("🔄 GitHub user profile synced: githubId={}", githubId);
             } else {
-                log.info("✅ Returning GitHub user: {} (githubId={})", finalEmail, githubId);
+                log.info("✅ Returning GitHub user: githubId={}", githubId);
             }
         }
 
-        // ── Step 5: Issue JWT tokens ──────────────────────────────────
-        String accessToken  = jwtUtil.generateAccessToken(user.getId(), user.getEmail(), user.getRole().name());
-        String refreshToken = createRefreshToken(user);
-
-        return buildAuthResponse(user, accessToken, refreshToken);
+        if (!Boolean.TRUE.equals(user.getIsActive())) {
+            throw new ForbiddenException("Account is disabled");
+        }
+        return user;
     }
 }
 

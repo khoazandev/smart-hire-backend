@@ -18,11 +18,13 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.CommandLineRunner;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
+import java.security.SecureRandom;
 import java.time.LocalDate;
 import java.util.*;
 
@@ -30,6 +32,7 @@ import java.util.*;
 @RequiredArgsConstructor
 @Slf4j
 @Profile("!prod")  // Never run in production, even if seed.enabled is misconfigured
+@ConditionalOnProperty(name = "app.seed.enabled", havingValue = "true")
 public class DatabaseSeeder implements CommandLineRunner {
 
     private final UserRepository userRepository;
@@ -39,6 +42,9 @@ public class DatabaseSeeder implements CommandLineRunner {
 
     @Value("${app.seed.enabled:false}")
     private boolean seedEnabled;
+
+    @Value("${app.seed.password:}")
+    private String configuredSeedPassword;
 
     @Override
     public void run(String... args) throws Exception {
@@ -54,7 +60,8 @@ public class DatabaseSeeder implements CommandLineRunner {
 
         log.info("Starting database seeding (20 Companies, 50 Jobs)...");
 
-        String genericPassword = passwordEncoder.encode("Password123!");
+        String rawSeedPassword = resolveSeedPassword();
+        String genericPassword = passwordEncoder.encode(rawSeedPassword);
         List<Company> createdCompanies = new ArrayList<>();
 
         // 1. Array of 20 Top Companies in VN
@@ -215,5 +222,16 @@ public class DatabaseSeeder implements CommandLineRunner {
         }
 
         log.info("Finished Database Seeding! Total Companies: {} | Total Jobs: 50", createdCompanies.size());
+    }
+
+    private String resolveSeedPassword() {
+        if (configuredSeedPassword != null && !configuredSeedPassword.isBlank()) {
+            return configuredSeedPassword;
+        }
+        byte[] bytes = new byte[15];
+        new SecureRandom().nextBytes(bytes);
+        String generated = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+        log.info("Generated one-time dev seed password for DatabaseSeeder accounts: {}", generated);
+        return generated;
     }
 }

@@ -139,14 +139,14 @@ public class CompanyServiceImpl implements CompanyService {
         Company company = findCompanyOrThrow(id);
         checkOwnership(company);
 
-        // Xóa logo cũ nếu có
-        if (company.getLogoUrl() != null && !company.getLogoUrl().isBlank()) {
-            fileStorageService.deleteFile(company.getLogoUrl());
-        }
-
+        String oldLogoUrl = company.getLogoUrl();
         String logoPath = fileStorageService.storeImage(file, "logos");
         company.setLogoUrl(logoPath);
         company = companyRepository.save(company);
+
+        if (oldLogoUrl != null && !oldLogoUrl.isBlank()) {
+            fileStorageService.deleteFile(oldLogoUrl);
+        }
 
         log.info("Logo uploaded for company: {}", company.getName());
         return toResponse(company);
@@ -158,14 +158,14 @@ public class CompanyServiceImpl implements CompanyService {
         Company company = findCompanyOrThrow(id);
         checkOwnership(company);
 
-        // Xóa cover cũ nếu có
-        if (company.getCoverUrl() != null && !company.getCoverUrl().isBlank() && !company.getCoverUrl().startsWith("http")) {
-            fileStorageService.deleteFile(company.getCoverUrl());
-        }
-
+        String oldCoverUrl = company.getCoverUrl();
         String coverPath = fileStorageService.storeImage(file, "covers");
         company.setCoverUrl(coverPath);
         company = companyRepository.save(company);
+
+        if (oldCoverUrl != null && !oldCoverUrl.isBlank()) {
+            fileStorageService.deleteFile(oldCoverUrl);
+        }
 
         log.info("Cover uploaded for company: {}", company.getName());
         return toResponse(company);
@@ -177,17 +177,19 @@ public class CompanyServiceImpl implements CompanyService {
         Company company = findCompanyOrThrow(id);
         checkOwnership(company);
 
-        // Xóa logo nếu có
-        if (company.getLogoUrl() != null && !company.getLogoUrl().isBlank() && !company.getLogoUrl().startsWith("http")) {
-            fileStorageService.deleteFile(company.getLogoUrl());
-        }
-        
-        // Xóa cover nếu có
-        if (company.getCoverUrl() != null && !company.getCoverUrl().isBlank() && !company.getCoverUrl().startsWith("http")) {
-            fileStorageService.deleteFile(company.getCoverUrl());
-        }
+        String logoUrl = company.getLogoUrl();
+        String coverUrl = company.getCoverUrl();
 
         companyRepository.delete(company);
+        companyRepository.flush();
+
+        if (logoUrl != null && !logoUrl.isBlank()) {
+            fileStorageService.deleteFile(logoUrl);
+        }
+        if (coverUrl != null && !coverUrl.isBlank()) {
+            fileStorageService.deleteFile(coverUrl);
+        }
+
         log.info("Company deleted: {}", company.getName());
     }
 

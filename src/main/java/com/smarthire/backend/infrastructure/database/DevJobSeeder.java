@@ -15,30 +15,37 @@ import com.smarthire.backend.shared.enums.Role;
 import com.smarthire.backend.shared.enums.SkillType;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Profile;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.security.SecureRandom;
 import java.time.LocalDate;
+import java.util.Base64;
 import java.util.List;
 
 @Component
 @RequiredArgsConstructor
 @Slf4j
+@Profile("!prod")
 @ConditionalOnProperty(name = "app.seed.enabled", havingValue = "true")
 public class DevJobSeeder implements ApplicationRunner {
 
     private static final String HR_EMAIL = "hr@smarthire.local";
-    private static final String HR_PASSWORD = "Password123!";
 
     private final UserRepository userRepository;
     private final CompanyRepository companyRepository;
     private final JobRepository jobRepository;
     private final PasswordEncoder passwordEncoder;
+
+    @Value("${app.seed.password:}")
+    private String configuredSeedPassword;
 
     @Override
     @Transactional
@@ -51,7 +58,7 @@ public class DevJobSeeder implements ApplicationRunner {
         User hrUser = userRepository.findByEmail(HR_EMAIL)
                 .orElseGet(() -> userRepository.save(User.builder()
                         .email(HR_EMAIL)
-                        .passwordHash(passwordEncoder.encode(HR_PASSWORD))
+                        .passwordHash(passwordEncoder.encode(resolveSeedPassword()))
                         .role(Role.HR)
                         .fullName("HR Demo")
                         .phone("+84 900 000 001")
@@ -176,8 +183,18 @@ public class DevJobSeeder implements ApplicationRunner {
         );
 
         jobRepository.saveAll(jobs);
-        log.info("Dev seed completed: inserted {} jobs (public: status OPEN)", jobs.size());
-        log.info("Seed HR account: {} / {}", HR_EMAIL, HR_PASSWORD);
+        log.info("Dev seed completed: inserted {} jobs (public: status OPEN) for HR {}", jobs.size(), HR_EMAIL);
+    }
+
+    private String resolveSeedPassword() {
+        if (configuredSeedPassword != null && !configuredSeedPassword.isBlank()) {
+            return configuredSeedPassword;
+        }
+        byte[] bytes = new byte[15];
+        new SecureRandom().nextBytes(bytes);
+        String generated = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+        log.info("Generated one-time dev seed password for DevJobSeeder ({}): {}", HR_EMAIL, generated);
+        return generated;
     }
 
     private static JobSkill skill(String name, SkillType type) {

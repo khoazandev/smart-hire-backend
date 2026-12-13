@@ -14,7 +14,6 @@ import com.smarthire.backend.features.onboarding.dto.VerifiedCvData;
 import com.smarthire.backend.infrastructure.ai.client.OllamaClient;
 import com.smarthire.backend.infrastructure.ai.client.CvTextExtractor;
 import com.smarthire.backend.infrastructure.ai.client.FptAiClient;
-import com.smarthire.backend.infrastructure.ai.client.GeminiClient;
 import com.smarthire.backend.infrastructure.ai.dto.FptAiIdrResponse;
 import com.smarthire.backend.infrastructure.ai.prompts.PromptTemplates;
 import com.smarthire.backend.infrastructure.storage.FileStorageService;
@@ -39,7 +38,6 @@ public class AiServiceImpl implements AiService {
 
     private final OllamaClient ollamaClient;
     private final CvTextExtractor cvTextExtractor;
-    private final GeminiClient geminiClient;
     private final FptAiClient fptAiClient;
     private final CvFileRepository cvFileRepository;
     private final FileStorageService fileStorageService;
@@ -222,11 +220,7 @@ public class AiServiceImpl implements AiService {
 
             // Lấy kết quả đầu tiên (thường chỉ có 1 card trên 1 ảnh)
             FptAiIdrResponse.FptAiIdrData data = response.getData().get(0);
-            
-            // Log full response for debugging
-            try {
-                log.info("🔍 FPT AI Raw JSON for Type {}: {}", data.getType(), objectMapper.writeValueAsString(data));
-            } catch (Exception ignored) {}
+            log.debug("FPT AI IDR parsed document type: {}", data.getType());
 
             FptAiIdrResponse.FptAiIdrInfo info = data.getInfo();
             
@@ -299,7 +293,7 @@ public class AiServiceImpl implements AiService {
             log.error("❌ Failed to verify ID card via FPT AI: {}", e.getMessage(), e);
             return OnboardingAiVerificationResult.builder()
                     .isValid(false)
-                    .feedbackReason("Lỗi kết nối hoặc xử lý API FPT AI: " + e.getMessage())
+                    .feedbackReason("Lỗi kết nối hoặc xử lý API xác minh giấy tờ. Vui lòng thử lại sau.")
                     .build();
         }
     }

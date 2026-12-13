@@ -7,12 +7,14 @@ import org.springframework.core.io.FileSystemResource;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.RestTemplate;
 
 import java.nio.file.Path;
+import java.time.Duration;
 
 @Component
 @Slf4j
@@ -27,7 +29,10 @@ public class FptAiClient {
             @Value("${fpt.ai.idr-url}") String idrUrl) {
         this.apiKey = apiKey;
         this.idrUrl = idrUrl;
-        this.restTemplate = new RestTemplate();
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(Duration.ofSeconds(10));
+        factory.setReadTimeout(Duration.ofSeconds(30));
+        this.restTemplate = new RestTemplate(factory);
     }
 
     public FptAiIdrResponse recognizeIdCard(Path imagePath) {

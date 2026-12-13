@@ -1,6 +1,9 @@
 package com.smarthire.backend.features.cv.service;
 
+import com.smarthire.backend.core.exception.ForbiddenException;
 import com.smarthire.backend.core.exception.ResourceNotFoundException;
+import com.smarthire.backend.core.security.SecurityUtils;
+import com.smarthire.backend.features.auth.entity.User;
 import com.smarthire.backend.features.candidate.entity.CandidateProfile;
 import com.smarthire.backend.features.candidate.entity.CvFile;
 import com.smarthire.backend.features.candidate.repository.CandidateProfileRepository;
@@ -11,6 +14,7 @@ import com.smarthire.backend.features.cv.entity.CvBuilderData;
 import com.smarthire.backend.features.cv.repository.CvBuilderDataRepository;
 import com.smarthire.backend.shared.enums.CvFileType;
 import com.smarthire.backend.shared.enums.CvSource;
+import com.smarthire.backend.shared.enums.Role;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -45,6 +49,7 @@ public class CvBuilderServiceImpl implements CvBuilderService {
     public CvBuilderResponse getCvBuilderDataByCvFileId(Long cvFileId) {
         CvBuilderData data = cvBuilderDataRepository.findByCvFileId(cvFileId)
                 .orElseThrow(() -> new ResourceNotFoundException("No CV Builder Data found for cvFileId: " + cvFileId));
+        verifyOwnership(data);
 
         return mapToResponse(data);
     }
@@ -86,6 +91,7 @@ public class CvBuilderServiceImpl implements CvBuilderService {
     public CvBuilderResponse updateCvBuilderDataByCvFileId(Long cvFileId, CvBuilderRequest request) {
         CvBuilderData data = cvBuilderDataRepository.findByCvFileId(cvFileId)
                 .orElseThrow(() -> new ResourceNotFoundException("No CV Builder Data found for cvFileId: " + cvFileId));
+        verifyOwnership(data);
 
         data.setTemplateId(request.getTemplateId());
         data.setSectionsData(request.getSectionsData());
@@ -100,6 +106,19 @@ public class CvBuilderServiceImpl implements CvBuilderService {
 
         log.info("✅ Updated CV builder data — cvFileId={}", cvFileId);
         return mapToResponse(data);
+    }
+
+    private void verifyOwnership(CvBuilderData data) {
+        User currentUser = SecurityUtils.getCurrentUser();
+        if (currentUser.getRole() == Role.ADMIN) {
+            return;
+        }
+        Long ownerUserId = data.getCandidateProfile() != null && data.getCandidateProfile().getUser() != null
+                ? data.getCandidateProfile().getUser().getId()
+                : null;
+        if (!currentUser.getId().equals(ownerUserId)) {
+            throw new ForbiddenException("You do not have permission to access this CV");
+        }
     }
 
     private CvBuilderResponse mapToResponse(CvBuilderData entity) {

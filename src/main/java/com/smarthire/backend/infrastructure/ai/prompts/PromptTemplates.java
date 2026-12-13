@@ -495,15 +495,6 @@ public final class PromptTemplates {
             - Evaluate based on technical accuracy, clarity, and relevance.
             - ALL textual content (feedback, strengths, weaknesses, followUpQuestion) MUST be in Vietnamese.
             - Return ONLY the JSON, absolutely no conversational text.
-=======
-            Rules for generating the response:
-            - overallRating must be a number between 0 and 10
-            - Identify 2-5 strengths and 2-5 weaknesses.
-            - Provide 3-8 issues and 3-6 suggestions
-            - 'quote' in issues MUST be exact words from the CV. Do NOT paraphrase it. If the issue is a missing section (e.g., no email), quote can be "N/A" or empty string.
-            - CRITICAL: All textual output in the JSON (description, section, suggestion, strengths, weaknesses, summary) MUST be written in 100% Vietnamese (Tiếng Việt). Exception: The 'quote' field MUST remain in the original language of the CV exactly as written.
-            - Return ONLY the JSON, absolutely no conversational text, no JSON markdown blocks.
->>>>>>> Stashed changes
             """;
 
     /**

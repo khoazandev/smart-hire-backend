@@ -1,7 +1,9 @@
 package com.smarthire.backend.features.application.service;
 
 import com.smarthire.backend.core.exception.BadRequestException;
+import com.smarthire.backend.core.exception.ForbiddenException;
 import com.smarthire.backend.core.exception.ResourceNotFoundException;
+import com.smarthire.backend.core.security.SecurityUtils;
 import com.smarthire.backend.features.application.dto.ChangeStageRequest;
 import com.smarthire.backend.features.application.dto.employer.*;
 import com.smarthire.backend.features.application.entity.Application;
@@ -13,17 +15,25 @@ import com.smarthire.backend.features.application.repository.ApplicationReposito
 import com.smarthire.backend.features.auth.entity.User;
 import com.smarthire.backend.features.auth.repository.UserRepository;
 import com.smarthire.backend.features.candidate.entity.CandidateProfile;
+import com.smarthire.backend.features.job.entity.Job;
+import com.smarthire.backend.features.job.repository.JobRepository;
 import com.smarthire.backend.features.onboarding.entity.OnboardingDocument;
 import com.smarthire.backend.features.onboarding.repository.OnboardingDocumentRepository;
 import com.smarthire.backend.infrastructure.ai.service.AiService;
+import com.smarthire.backend.infrastructure.storage.FileStorageService;
 import com.smarthire.backend.shared.enums.ApplicationStage;
+import com.smarthire.backend.shared.enums.Role;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.io.Resource;
+import org.springframework.core.io.UrlResource;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.net.MalformedURLException;
+import java.nio.file.Path;
 import java.util.List;
 
 @Service
@@ -35,14 +45,19 @@ public class EmployerApplicationServiceImpl implements EmployerApplicationServic
     private final ApplicationAiResultRepository aiResultRepository;
     private final ApplicationNoteRepository noteRepository;
     private final UserRepository userRepository;
+    private final JobRepository jobRepository;
     private final ApplicationService coreApplicationService;
     private final AiService aiService;
     private final OnboardingDocumentRepository onboardingDocumentRepository;
+    private final FileStorageService fileStorageService;
 
     @Override
     @Transactional(readOnly = true)
     public ApplicantListResponse getApplicantsByJob(Long jobId, Long employerId, String search, String sortBy, Pageable pageable) {
-        // Simplified query for testing - in production should verify employerId owns jobId
+        Job job = jobRepository.findById(jobId)
+                .orElseThrow(() -> new ResourceNotFoundException("Job not found with id: " + jobId));
+        verifyEmployerOwnsJob(job, employerId);
+
         Page<Application> applications = applicationRepository.findByJobId(jobId, pageable);
         
         List<EmployerApplicationResponse> dtoList = applications.stream()
@@ -175,16 +190,51 @@ public class EmployerApplicationServiceImpl implements EmployerApplicationServic
         }
     }
 
+    @Override
+    @Transactional(readOnly = true)
+    public Resource downloadApplicantCv(Long jobId, Long applicantId, Long employerId) {
+        Application app = getApplicationAndVerifyEmployer(jobId, applicantId, employerId);
+        if (app.getCvFile() == null || app.getCvFile().getFilePath() == null) {
+            throw new ResourceNotFoundException("CV File not found for application: " + applicantId);
+        }
+
+        Path filePath = fileStorageService.getFilePath(app.getCvFile().getFilePath());
+        try {
+            Resource resource = new UrlResource(filePath.toUri());
+            if (!resource.exists() || !resource.isReadable()) {
+                throw new ResourceNotFoundException("CV File on disk not found for application: " + applicantId);
+            }
+            return resource;
+        } catch (MalformedURLException e) {
+            throw new ResourceNotFoundException("CV File could not be read for application: " + applicantId);
+        }
+    }
+
     private Application getApplicationAndVerifyEmployer(Long jobId, Long applicantId, Long employerId) {
         Application app = applicationRepository.findById(applicantId)
                 .orElseThrow(() -> new ResourceNotFoundException("Application not found"));
-                
+
         if (!app.getJob().getId().equals(jobId)) {
             throw new BadRequestException("Application does not belong to this job");
         }
-        
-        // TODO: Verify employerId actually owns this job's company
+
+        verifyEmployerOwnsJob(app.getJob(), employerId);
         return app;
+    }
+
+    private void verifyEmployerOwnsJob(Job job, Long employerId) {
+        if (SecurityUtils.hasRole(Role.ADMIN)) {
+            return;
+        }
+        if (!SecurityUtils.hasRole(Role.HR)) {
+            throw new ForbiddenException("Only HR or ADMIN owning this job can access applicants");
+        }
+        boolean isJobCreator = job.getCreatedBy() != null && job.getCreatedBy().getId().equals(employerId);
+        boolean isCompanyOwner = job.getCompany() != null && job.getCompany().getCreatedBy() != null
+                && job.getCompany().getCreatedBy().getId().equals(employerId);
+        if (!isJobCreator && !isCompanyOwner) {
+            throw new ForbiddenException("You do not have permission to access applicants for this job");
+        }
     }
 
     private EmployerApplicationResponse toEmployerResponse(Application app) {

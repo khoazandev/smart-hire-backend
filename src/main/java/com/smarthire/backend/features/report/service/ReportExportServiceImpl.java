@@ -95,13 +95,13 @@ public class ReportExportServiceImpl implements ReportExportService {
             sb.append(job.getId()).append(',');
             sb.append(escapeCsv(job.getTitle())).append(',');
             sb.append(escapeCsv(job.getCompany() != null ? job.getCompany().getName() : "")).append(',');
-            sb.append(job.getStatus().name()).append(',');
-            sb.append(job.getJobType().name()).append(',');
-            sb.append(job.getJobLevel().name()).append(',');
+            sb.append(job.getStatus() != null ? job.getStatus().name() : "").append(',');
+            sb.append(job.getJobType() != null ? job.getJobType().name() : "").append(',');
+            sb.append(job.getJobLevel() != null ? job.getJobLevel().name() : "").append(',');
             sb.append(escapeCsv(job.getLocation() != null ? job.getLocation() : "")).append(',');
             sb.append(job.getSalaryMin() != null ? job.getSalaryMin().toPlainString() : "").append(',');
             sb.append(job.getSalaryMax() != null ? job.getSalaryMax().toPlainString() : "").append(',');
-            sb.append(job.getSalaryCurrency()).append(',');
+            sb.append(escapeCsv(job.getSalaryCurrency() != null ? job.getSalaryCurrency() : "")).append(',');
             sb.append(job.getDeadline() != null ? job.getDeadline().format(DATE_FMT) : "").append(',');
             sb.append(job.getCreatedAt() != null ? job.getCreatedAt().format(FMT) : "");
             sb.append('\n');
@@ -111,10 +111,16 @@ public class ReportExportServiceImpl implements ReportExportService {
     }
 
     private String escapeCsv(String value) {
-        if (value == null) return "";
-        if (value.contains(",") || value.contains("\"") || value.contains("\n")) {
-            return "\"" + value.replace("\"", "\"\"") + "\"";
+        if (value == null || value.isEmpty()) return "";
+        String safe = value;
+        char first = safe.charAt(0);
+        // Neutralize spreadsheet formula injection (=, +, -, @, tab, CR)
+        if (first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r') {
+            safe = "'" + safe;
         }
-        return value;
+        if (safe.contains(",") || safe.contains("\"") || safe.contains("\n") || safe.contains("\r")) {
+            return "\"" + safe.replace("\"", "\"\"") + "\"";
+        }
+        return safe;
     }
 }

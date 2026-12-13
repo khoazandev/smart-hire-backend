@@ -3,6 +3,8 @@ package com.smarthire.backend.features.application.service;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.smarthire.backend.core.exception.BadRequestException;
+import com.smarthire.backend.core.exception.ForbiddenException;
 import com.smarthire.backend.core.exception.ResourceNotFoundException;
 import com.smarthire.backend.features.application.dto.employer.FilterResultResponse;
 import com.smarthire.backend.features.application.dto.employer.FilterSessionResponse;
@@ -61,16 +63,16 @@ public class AiFilterServiceImpl implements AiFilterService {
                 .orElseThrow(() -> new ResourceNotFoundException("Job", jobId));
 
         if (!job.getCreatedBy().getId().equals(employerId)) {
-            throw new IllegalArgumentException("Bạn không có quyền lọc CV cho tin tuyển dụng này.");
+            throw new ForbiddenException("Bạn không có quyền lọc CV cho tin tuyển dụng này.");
         }
 
         if (job.getDescription() == null || job.getDescription().isBlank()) {
-            throw new IllegalArgumentException("Tin tuyển dụng phải có mô tả công việc (JD) trước khi chạy AI filter.");
+            throw new BadRequestException("Tin tuyển dụng phải có mô tả công việc (JD) trước khi chạy AI filter.");
         }
 
         List<Application> applications = applicationRepository.findByJobIdOrderByAppliedAtDesc(jobId);
         if (applications.isEmpty()) {
-            throw new IllegalArgumentException("Chưa có ứng viên nào ứng tuyển vào vị trí này.");
+            throw new BadRequestException("Chưa có ứng viên nào ứng tuyển vào vị trí này.");
         }
 
         User employer = userRepository.findById(employerId)
@@ -92,23 +94,25 @@ public class AiFilterServiceImpl implements AiFilterService {
             session.setStatus(FilterStatus.PRE_FILTERING);
             filterSessionRepository.save(session);
 
-            Map<Long, String> preFilterResults = runPreFilter(job, applications, conditionsJson);
+            Map<Long, PreFilterEntry> preFilterResults = runPreFilter(job, applications, conditionsJson);
 
             // Save pre-filter results
+            Map<Long, AiFilterResult> savedResultsByAppId = new HashMap<>();
             List<Long> suitableAppIds = new ArrayList<>();
             for (Application app : applications) {
-                String classification = preFilterResults.getOrDefault(app.getId(), "NEEDS_REVIEW");
+                PreFilterEntry entry = preFilterResults.getOrDefault(app.getId(), new PreFilterEntry("NEEDS_REVIEW", ""));
+                String classification = entry.classification();
 
-                // Extract reason from the full pre-filter data (stored temporarily)
                 AiFilterResult result = AiFilterResult.builder()
                         .filterSession(session)
                         .application(app)
                         .phase(FilterPhase.PRE_FILTER)
                         .classification(mapPreFilterClassification(classification))
                         .confidence(FilterConfidence.MEDIUM)
-                        .preFilterReason(preFilterReasons.getOrDefault(app.getId(), ""))
+                        .preFilterReason(entry.reason())
                         .build();
-                filterResultRepository.save(result);
+                result = filterResultRepository.save(result);
+                savedResultsByAppId.put(app.getId(), result);
 
                 if ("SUITABLE".equals(classification) || "NEEDS_REVIEW".equals(classification)) {
                     suitableAppIds.add(app.getId());
@@ -130,22 +134,17 @@ public class AiFilterServiceImpl implements AiFilterService {
                 try {
                     DeepEvalResult deepResult = runDeepEvaluation(job, app, conditionsJson);
 
-                    // Update the existing pre-filter result with deep eval data
-                    var existingResults = filterResultRepository
-                            .findByFilterSessionIdAndPhase(session.getId(), FilterPhase.PRE_FILTER);
-                    for (AiFilterResult existing : existingResults) {
-                        if (existing.getApplication().getId().equals(app.getId())) {
-                            existing.setPhase(FilterPhase.DEEP_EVAL);
-                            existing.setMatchScore(deepResult.matchScore);
-                            existing.setClassification(deepResult.classification);
-                            existing.setConfidence(deepResult.confidence);
-                            existing.setSummary(deepResult.summary);
-                            existing.setStrengths(toJson(deepResult.strengths));
-                            existing.setMissingRequirements(toJson(deepResult.missingRequirements));
-                            existing.setRecommendation(deepResult.recommendation);
-                            filterResultRepository.save(existing);
-                            break;
-                        }
+                    AiFilterResult existing = savedResultsByAppId.get(app.getId());
+                    if (existing != null) {
+                        existing.setPhase(FilterPhase.DEEP_EVAL);
+                        existing.setMatchScore(deepResult.matchScore);
+                        existing.setClassification(deepResult.classification);
+                        existing.setConfidence(deepResult.confidence);
+                        existing.setSummary(deepResult.summary);
+                        existing.setStrengths(toJson(deepResult.strengths));
+                        existing.setMissingRequirements(toJson(deepResult.missingRequirements));
+                        existing.setRecommendation(deepResult.recommendation);
+                        filterResultRepository.save(existing);
                     }
 
                     if (deepResult.classification != FilterClassification.NOT_SUITABLE) {
@@ -173,18 +172,20 @@ public class AiFilterServiceImpl implements AiFilterService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public FilterSessionResponse getFilterSession(Long sessionId, Long employerId) {
         AiFilterSession session = filterSessionRepository.findById(sessionId)
                 .orElseThrow(() -> new ResourceNotFoundException("FilterSession", sessionId));
 
         if (!session.getCreatedBy().getId().equals(employerId)) {
-            throw new IllegalArgumentException("Bạn không có quyền xem kết quả này.");
+            throw new ForbiddenException("Bạn không có quyền xem kết quả này.");
         }
 
         return toSessionResponse(session);
     }
 
     @Override
+    @Transactional(readOnly = true)
     public List<FilterSessionResponse> getFilterHistory(Long jobId, Long employerId) {
         return filterSessionRepository.findByJobIdAndCreatedByIdOrderByCreatedAtDesc(jobId, employerId)
                 .stream()
@@ -196,10 +197,9 @@ public class AiFilterServiceImpl implements AiFilterService {
     //  PHASE 1 — PRE-FILTER
     // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-    // Temp storage for reasons across the method call
-    private Map<Long, String> preFilterReasons = new HashMap<>();
+    private record PreFilterEntry(String classification, String reason) {}
 
-    private Map<Long, String> runPreFilter(Job job, List<Application> applications, String conditionsJson) {
+    private Map<Long, PreFilterEntry> runPreFilter(Job job, List<Application> applications, String conditionsJson) {
         log.info("📋 Phase 1: Pre-filtering {} candidates", applications.size());
 
         // Build candidate snippets JSON
@@ -238,9 +238,8 @@ public class AiFilterServiceImpl implements AiFilterService {
         return parsePreFilterResponse(aiResponse);
     }
 
-    private Map<Long, String> parsePreFilterResponse(String aiResponse) {
-        Map<Long, String> results = new HashMap<>();
-        preFilterReasons = new HashMap<>();
+    private Map<Long, PreFilterEntry> parsePreFilterResponse(String aiResponse) {
+        Map<Long, PreFilterEntry> results = new HashMap<>();
 
         try {
             String json = cleanJsonResponse(aiResponse);
@@ -248,11 +247,11 @@ public class AiFilterServiceImpl implements AiFilterService {
 
             if (array.isArray()) {
                 for (JsonNode node : array) {
+                    if (!node.has("candidateId")) continue;
                     long candidateId = node.get("candidateId").asLong();
                     String classification = node.has("classification") ? node.get("classification").asText() : "NEEDS_REVIEW";
                     String reason = node.has("reason") ? node.get("reason").asText() : "";
-                    results.put(candidateId, classification);
-                    preFilterReasons.put(candidateId, reason);
+                    results.put(candidateId, new PreFilterEntry(classification, reason));
                 }
             }
         } catch (Exception e) {

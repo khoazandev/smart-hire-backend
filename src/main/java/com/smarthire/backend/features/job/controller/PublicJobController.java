@@ -1,5 +1,6 @@
 package com.smarthire.backend.features.job.controller;
 
+import com.smarthire.backend.core.exception.ResourceNotFoundException;
 import com.smarthire.backend.features.job.dto.JobResponse;
 import com.smarthire.backend.features.job.entity.Job;
 import com.smarthire.backend.features.job.repository.JobRepository;
@@ -8,6 +9,7 @@ import com.smarthire.backend.features.job.dto.JobSkillDto;
 import com.smarthire.backend.features.job.service.JobService;
 import com.smarthire.backend.shared.constants.ApiPaths;
 import com.smarthire.backend.shared.dto.ApiResponse;
+import com.smarthire.backend.shared.enums.JobStatus;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -45,6 +47,9 @@ public class PublicJobController {
     @GetMapping("/{id}")
     public ResponseEntity<ApiResponse<JobResponse>> getJobDetail(@PathVariable Long id) {
         JobResponse response = jobService.getJobById(id);
+        if (response.getStatus() != JobStatus.OPEN) {
+            throw new ResourceNotFoundException("Job not found with id: " + id);
+        }
         return ResponseEntity.ok(ApiResponse.success(response));
     }
 

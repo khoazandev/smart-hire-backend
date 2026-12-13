@@ -7,11 +7,13 @@ import com.smarthire.backend.features.onboarding.service.OnboardingService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 @RestController
 @RequestMapping("/api/v1/onboarding")
+@PreAuthorize("isAuthenticated()")
 @RequiredArgsConstructor
 public class OnboardingController {
 

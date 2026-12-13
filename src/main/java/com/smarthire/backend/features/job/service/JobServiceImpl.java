@@ -164,8 +164,10 @@ public class JobServiceImpl implements JobService {
 
     private void checkOwnership(Job job) {
         User currentUser = SecurityUtils.getCurrentUser();
-        // Fallback for mock/seeded jobs that might not have a proper creator structure
-        if (job.getCreatedBy() != null && !job.getCreatedBy().getId().equals(currentUser.getId())) {
+        if (currentUser.getRole() == Role.ADMIN) {
+            return;
+        }
+        if (job.getCreatedBy() == null || !job.getCreatedBy().getId().equals(currentUser.getId())) {
             throw new ForbiddenException("You do not have permission to modify this job");
         }
     }
