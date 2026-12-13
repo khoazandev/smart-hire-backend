@@ -67,7 +67,7 @@
 
 ## 3. Auth
 
-> Rate-limited endpoints (`AuthRateLimitInterceptor`): `/register`, `/login`, `/refresh-token`, `/forgot-password`, `/reset-password`, `/oauth/exchange` (returns HTTP `429` JSON `ApiResponse` when exceeded).
+> Rate-limited endpoints (`AuthRateLimitInterceptor`): `/register`, `/login`, `/refresh-token`, `/forgot-password`, `/verify-reset-token`, `/reset-password`, `/oauth/exchange` (returns HTTP `429` JSON `ApiResponse` when exceeded).
 
 ### `POST /api/v1/auth/register` 🔓 Public
 Register a new `CANDIDATE` or `HR` account.
@@ -112,6 +112,9 @@ Authenticated. Revokes the submitted `refreshToken` owned by the current user.
 
 ### `POST /api/v1/auth/forgot-password` 🔓 Public
 Body: `{ "email": "user@example.com" }`. Always returns uniform `200 OK` regardless of account existence.
+
+### `GET /api/v1/auth/verify-reset-token?token=...` 🔓 Public
+Validates whether a password reset token exists, is unused, and has not expired without exposing email or user information. Returns `200 OK` (`ApiResponse<Void>`) if valid or `400 Bad Request` if invalid/used/expired. Rate-limited.
 
 ### `POST /api/v1/auth/reset-password` 🔓 Public
 Body: `{ "token": "...", "newPassword": "..." }`.
@@ -213,7 +216,7 @@ Authenticated. Returns current authenticated user info.
 - `POST /api/v1/applications/apply` (`CANDIDATE`) — Apply to an `OPEN` job with own `cvFileId`.
 - `GET /api/v1/applications/me` (`CANDIDATE`) — List candidate's applications.
 - `DELETE /api/v1/applications/{id}` (`CANDIDATE`, owner, `APPLIED` stage only) — Withdraw application.
-- `GET /api/v1/applications/{id}` (Authenticated: applicant, job-owning HR, or ADMIN).
+- `GET /api/v1/applications/{id}` (Authenticated: applicant, job-owning HR, or ADMIN) — Returns application details (`companyName`, `currentStage`, `appliedAt`, `updatedAt`) including chronological stage transition `history[]` (`id`, `fromStage`, `toStage`, `note`, `createdAt`, `changedByName`).
 - `GET /api/v1/applications/job/{jobId}?stage=...` (`HR` / `ADMIN`, job owner).
 - `PATCH /api/v1/applications/{id}/stage` (`HR` / `ADMIN`, job owner) — Change stage + emit WebSocket & notification.
 
@@ -281,7 +284,7 @@ Authenticated. Returns current authenticated user info.
 ## 13. Notifications & WebSocket STOMP
 
 ### REST (`/api/v1/notifications`)
-- `GET /api/v1/notifications?page=0&size=20` (size capped at 100) — Paginated notifications.
+- `GET /api/v1/notifications?page=0&size=20&unreadOnly=false` (size capped at 100) — Paginated notifications; pass `unreadOnly=true` to filter unread notifications at query level.
 - `GET /api/v1/notifications/unread-count` — Unread count.
 - `PATCH /api/v1/notifications/{id}/read` — Mark notification as read (owner-checked).
 - `PATCH /api/v1/notifications/read-all` — Mark all notifications as read.
@@ -306,3 +309,9 @@ Authenticated. Returns current authenticated user info.
 - `GET /api/v1/admin/dashboard/overview` (`ADMIN`) — Platform-wide aggregated overview.
 - `GET /api/v1/admin/reports/applications/csv` (`ADMIN`) — Export all applications CSV.
 - `GET /api/v1/admin/reports/jobs/csv` (`ADMIN`) — Export all jobs CSV.
+
+### Admin User Management (`/api/v1/admin/users`) — `ADMIN` only
+- `GET /api/v1/admin/users?page=0&size=20&keyword=...&role=CANDIDATE|HR|ADMIN&active=true|false` — Paginated user listing with optional search/filter (never returns `passwordHash` or tokens).
+- `GET /api/v1/admin/users/{id}` — Get user details by ID.
+- `PATCH /api/v1/admin/users/{id}/toggle-active` — Lock or unlock a user account (self-deactivation blocked; revokes all active refresh tokens when locking).
+- `PATCH /api/v1/admin/users/{id}/role` — Body `{ "role": "CANDIDATE | HR | ADMIN" }`. Update user role (self-demotion blocked).

@@ -34,6 +34,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.util.Comparator;
 import java.util.List;
 
 @Service
@@ -305,12 +306,17 @@ public class ApplicationServiceImpl implements ApplicationService {
     }
 
     private ApplicationResponse toResponse(Application app) {
-        List<StageHistoryDto> historyDtos = app.getHistory().stream()
+        List<ApplicationStageHistory> rawHistory = app.getHistory() != null ? app.getHistory() : List.of();
+        List<StageHistoryDto> historyDtos = rawHistory.stream()
+                .sorted(Comparator.comparing(
+                        ApplicationStageHistory::getCreatedAt,
+                        Comparator.nullsLast(Comparator.naturalOrder())))
                 .map(h -> StageHistoryDto.builder()
                         .id(h.getId())
                         .fromStage(h.getFromStage())
                         .toStage(h.getToStage())
-                        .changedBy(h.getChangedBy().getId())
+                        .changedBy(h.getChangedBy() != null ? h.getChangedBy().getId() : null)
+                        .changedByName(h.getChangedBy() != null ? h.getChangedBy().getFullName() : null)
                         .note(h.getNote())
                         .createdAt(h.getCreatedAt())
                         .build())
@@ -320,11 +326,14 @@ public class ApplicationServiceImpl implements ApplicationService {
                 .id(app.getId())
                 .jobId(app.getJob().getId())
                 .jobTitle(app.getJob().getTitle())
+                .companyName(app.getJob().getCompany() != null ? app.getJob().getCompany().getName() : "")
                 .candidateProfileId(app.getCandidateProfile().getId())
                 .cvFileId(app.getCvFile().getId())
                 .stage(app.getStage())
+                .currentStage(app.getStage())
                 .appliedAt(app.getAppliedAt())
                 .updatedAt(app.getUpdatedAt())
+                .history(historyDtos)
                 .stageHistory(historyDtos)
                 .build();
     }

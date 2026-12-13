@@ -55,8 +55,16 @@ public class NotificationServiceImpl implements NotificationService {
     @Override
     @Transactional(readOnly = true)
     public Page<NotificationResponse> getNotifications(Long userId, Pageable pageable) {
-        return notificationRepository.findByUserIdOrderByCreatedAtDesc(userId, pageable)
-                .map(this::toResponse);
+        return getNotifications(userId, false, pageable);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Page<NotificationResponse> getNotifications(Long userId, boolean unreadOnly, Pageable pageable) {
+        Page<Notification> page = unreadOnly
+                ? notificationRepository.findByUserIdAndIsReadFalseOrderByCreatedAtDesc(userId, pageable)
+                : notificationRepository.findByUserIdOrderByCreatedAtDesc(userId, pageable);
+        return page.map(this::toResponse);
     }
 
     @Override

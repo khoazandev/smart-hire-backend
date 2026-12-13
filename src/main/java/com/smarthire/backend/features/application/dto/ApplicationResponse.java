@@ -17,6 +17,7 @@ public class ApplicationResponse {
     private Long id;
     private Long jobId;
     private String jobTitle;
+    private String companyName;
     private Long candidateProfileId;
     
     // Candidate details
@@ -31,7 +32,9 @@ public class ApplicationResponse {
     private String cvFilePath;
     
     private ApplicationStage stage;
+    private ApplicationStage currentStage;
     private LocalDateTime appliedAt;
     private LocalDateTime updatedAt;
+    private List<StageHistoryDto> history;
     private List<StageHistoryDto> stageHistory;
 }

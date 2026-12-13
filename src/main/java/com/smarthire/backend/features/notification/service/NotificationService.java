@@ -11,6 +11,8 @@ public interface NotificationService {
 
     Page<NotificationResponse> getNotifications(Long userId, Pageable pageable);
 
+    Page<NotificationResponse> getNotifications(Long userId, boolean unreadOnly, Pageable pageable);
+
     void markAsRead(Long notificationId, Long userId);
 
     int markAllAsRead(Long userId);

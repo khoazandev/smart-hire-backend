@@ -14,6 +14,7 @@ public class StageHistoryDto {
     private ApplicationStage fromStage;
     private ApplicationStage toStage;
     private Long changedBy;
+    private String changedByName;
     private String note;
     private LocalDateTime createdAt;
 }

@@ -67,6 +67,7 @@ public class SecurityConfig {
                                 ApiPaths.AUTH + "/login",
                                 ApiPaths.AUTH + "/refresh-token",
                                 ApiPaths.AUTH + "/forgot-password",
+                                ApiPaths.AUTH + "/verify-reset-token",
                                 ApiPaths.AUTH + "/reset-password",
                                 ApiPaths.AUTH + "/github",
                                 ApiPaths.AUTH + "/github/callback",

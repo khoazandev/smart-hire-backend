@@ -140,6 +140,14 @@ public class AuthController {
                 "If an account with that email exists, a password reset link has been sent.", null));
     }
 
+    @GetMapping("/verify-reset-token")
+    @Operation(summary = "Verify reset token", description = "Checks whether a password reset token is valid without disclosing user information")
+    public ResponseEntity<ApiResponse<Void>> verifyResetToken(
+            @RequestParam(value = "token", required = false) String token) {
+        authService.verifyResetToken(token);
+        return ResponseEntity.ok(ApiResponse.success("Reset token is valid", null));
+    }
+
     @PostMapping("/reset-password")
     public ResponseEntity<ApiResponse<Void>> resetPassword(
             @Valid @RequestBody ResetPasswordRequest request) {

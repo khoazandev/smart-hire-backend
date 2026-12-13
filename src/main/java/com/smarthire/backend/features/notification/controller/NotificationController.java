@@ -5,6 +5,7 @@ import com.smarthire.backend.features.notification.dto.NotificationResponse;
 import com.smarthire.backend.features.notification.service.NotificationService;
 import com.smarthire.backend.shared.constants.ApiPaths;
 import com.smarthire.backend.shared.dto.ApiResponse;
+import com.smarthire.backend.shared.dto.PageResponse;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -21,19 +22,21 @@ public class NotificationController {
     private final NotificationService notificationService;
 
     /**
-     * Danh sách notification (phân trang).
-     * GET /api/notifications?page=0&size=20
+     * Danh sách notification (phân trang, hỗ trợ lọc unreadOnly).
+     * GET /api/v1/notifications?page=0&size=20&unreadOnly=true
      */
     @GetMapping
-    public ResponseEntity<ApiResponse<Page<NotificationResponse>>> getNotifications(
+    public ResponseEntity<ApiResponse<PageResponse<NotificationResponse>>> getNotifications(
             @RequestParam(defaultValue = "0") int page,
-            @RequestParam(defaultValue = "20") int size) {
+            @RequestParam(defaultValue = "20") int size,
+            @RequestParam(defaultValue = "false") boolean unreadOnly) {
 
         int safePage = Math.max(0, page);
         int safeSize = Math.min(Math.max(1, size), 100);
         Long userId = SecurityUtils.getCurrentUserId();
-        Page<NotificationResponse> notifications = notificationService.getNotifications(userId, PageRequest.of(safePage, safeSize));
-        return ResponseEntity.ok(ApiResponse.success(notifications));
+        Page<NotificationResponse> notifications =
+                notificationService.getNotifications(userId, unreadOnly, PageRequest.of(safePage, safeSize));
+        return ResponseEntity.ok(ApiResponse.success(PageResponse.from(notifications)));
     }
 
     /**

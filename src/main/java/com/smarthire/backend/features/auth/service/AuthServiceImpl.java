@@ -170,8 +170,11 @@ public class AuthServiceImpl implements AuthService {
     @Override
     @Transactional(readOnly = true)
     public void verifyResetToken(String token) {
+        if (token == null || token.isBlank()) {
+            throw new BadRequestException("Invalid or already used reset token");
+        }
         PasswordResetToken resetToken = passwordResetTokenRepository
-                .findByTokenAndIsUsedFalse(token)
+                .findByTokenAndIsUsedFalse(token.trim())
                 .orElseThrow(() -> new BadRequestException("Invalid or already used reset token"));
 
         if (resetToken.isExpired()) {
