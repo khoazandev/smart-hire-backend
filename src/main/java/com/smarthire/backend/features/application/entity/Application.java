@@ -6,11 +6,19 @@ import com.smarthire.backend.features.job.entity.Job;
 import com.smarthire.backend.shared.enums.ApplicationStage;
 import jakarta.persistence.*;
 import lombok.*;
+import org.hibernate.annotations.BatchSize;
 
 import java.time.LocalDateTime;
 
 @Entity
-@Table(name = "applications")
+@Table(name = "applications",
+        uniqueConstraints = @UniqueConstraint(name = "uk_applications_job_candidate", columnNames = {"job_id", "candidate_profile_id"}),
+        indexes = {
+                @Index(name = "idx_applications_job_stage", columnList = "job_id, stage"),
+                @Index(name = "idx_applications_candidate", columnList = "candidate_profile_id"),
+                @Index(name = "idx_applications_stage", columnList = "stage"),
+                @Index(name = "idx_applications_applied_at", columnList = "applied_at")
+        })
 @Getter
 @Setter
 @NoArgsConstructor
@@ -49,10 +57,12 @@ public class Application {
     private ApplicationAiResult aiResult;
 
     @Builder.Default
+    @BatchSize(size = 50)
     @OneToMany(mappedBy = "application", cascade = CascadeType.ALL, orphanRemoval = true)
     private java.util.List<ApplicationNote> notes = new java.util.ArrayList<>();
 
     @Builder.Default
+    @BatchSize(size = 50)
     @OneToMany(mappedBy = "application", cascade = CascadeType.ALL, orphanRemoval = true)
     private java.util.List<ApplicationStageHistory> history = new java.util.ArrayList<>();
 

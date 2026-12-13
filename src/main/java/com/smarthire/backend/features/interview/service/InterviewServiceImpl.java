@@ -22,6 +22,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.util.HtmlUtils;
 
 import java.time.format.DateTimeFormatter;
@@ -38,6 +39,7 @@ public class InterviewServiceImpl implements InterviewService {
     private final CandidateProfileRepository candidateProfileRepository;
     private final EmailService emailService;
     private final AiService aiService;
+    private final TransactionTemplate transactionTemplate;
 
     @Override
     @Transactional
@@ -266,12 +268,22 @@ public class InterviewServiceImpl implements InterviewService {
     }
 
     @Override
-    @Transactional(readOnly = true)
     public String generateQuestions(Long applicationId) {
         User currentUser = SecurityUtils.getCurrentUser();
-        Application application = applicationRepository.findById(applicationId)
-                .orElseThrow(() -> new ResourceNotFoundException("Application", applicationId));
-        verifyJobOwnerOrAdmin(application, currentUser);
+        // 1. Short read transaction: load application, verify ownership, preload lazy relations
+        Application application = transactionTemplate.execute(status -> {
+            Application app = applicationRepository.findById(applicationId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Application", applicationId));
+            verifyJobOwnerOrAdmin(app, currentUser);
+            if (app.getCvFile() != null) {
+                app.getCvFile().getFilePath();
+            }
+            if (app.getJob() != null && app.getJob().getSkills() != null) {
+                app.getJob().getSkills().size();
+            }
+            return app;
+        });
+        // 2. Outside DB transaction: call AI service
         return aiService.generateInterviewQuestions(application);
     }
 

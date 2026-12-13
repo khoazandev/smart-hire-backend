@@ -1,6 +1,7 @@
 package com.smarthire.backend.core.security;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import com.smarthire.backend.shared.dto.ApiResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -30,7 +31,7 @@ public class AuthRateLimitInterceptor implements HandlerInterceptor {
 
     // ponytail: in-memory per-JVM fixed window; replace with Redis/Bucket4j when scaling to multiple instances
     private final Map<String, WindowState> requestCounts = new ConcurrentHashMap<>();
-    private final ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+    private final ObjectMapper objectMapper = JsonMapper.builder().build();
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
@@ -64,7 +65,7 @@ public class AuthRateLimitInterceptor implements HandlerInterceptor {
                     "TOO_MANY_REQUESTS",
                     "Too many requests. Please try again later."
             );
-            objectMapper.writeValue(response.getWriter(), body);
+            response.getWriter().write(objectMapper.writeValueAsString(body));
             return false;
         }
 

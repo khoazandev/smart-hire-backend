@@ -9,4 +9,6 @@ import java.util.List;
 @Repository
 public interface CandidateSkillRepository extends JpaRepository<CandidateSkill, Long> {
     List<CandidateSkill> findByCandidateProfileId(Long candidateProfileId);
+
+    boolean existsByCandidateProfileId(Long candidateProfileId);
 }

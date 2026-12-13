@@ -32,6 +32,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
 
@@ -48,66 +49,83 @@ public class ApplicationServiceImpl implements ApplicationService {
     private final JobRepository jobRepository;
     private final AiService aiService;
     private final ApplicationAiResultRepository aiResultRepository;
+    private final TransactionTemplate transactionTemplate;
 
     // ── Apply to a job ──
 
     @Override
-    @Transactional
     public ApplicationResponse apply(ApplyJobRequest request) {
         User currentUser = SecurityUtils.getCurrentUser();
 
-        // 1. Lookup candidate profile
-        CandidateProfile profile = candidateProfileRepository.findByUserId(currentUser.getId())
-                .orElseThrow(() -> new BadRequestException(
-                        "Bạn cần tạo hồ sơ ứng viên trước khi ứng tuyển"));
+        record ApplyResult(Application application, ApplicationResponse response) {}
 
-        // 2. Validate job exists and is open
-        Job job = jobRepository.findById(request.getJobId())
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        "Job not found with id: " + request.getJobId()));
-        if (job.getStatus() != JobStatus.OPEN) {
-            throw new BadRequestException("Tin tuyển dụng này hiện không mở nhận hồ sơ");
-        }
+        // 1. Short write transaction: validate & persist application, preload data needed by AI
+        ApplyResult created = transactionTemplate.execute(status -> {
+            CandidateProfile profile = candidateProfileRepository.findByUserId(currentUser.getId())
+                    .orElseThrow(() -> new BadRequestException(
+                            "Bạn cần tạo hồ sơ ứng viên trước khi ứng tuyển"));
 
-        // 2b. Validate CV File exists and belongs to current candidate
-        CvFile cvFile = cvFileRepository.findById(request.getCvFileId())
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        "CV not found with id: " + request.getCvFileId()));
-        if (cvFile.getCandidateProfile() == null
-                || !cvFile.getCandidateProfile().getId().equals(profile.getId())) {
-            throw new ForbiddenException("Bạn không có quyền sử dụng CV này để ứng tuyển");
-        }
+            Job job = jobRepository.findById(request.getJobId())
+                    .orElseThrow(() -> new ResourceNotFoundException(
+                            "Job not found with id: " + request.getJobId()));
+            if (job.getStatus() != JobStatus.OPEN) {
+                throw new BadRequestException("Tin tuyển dụng này hiện không mở nhận hồ sơ");
+            }
 
-        // 3. Check duplicate application
-        if (applicationRepository.existsByJobIdAndCandidateProfileId(
-                request.getJobId(), profile.getId())) {
-            throw new BadRequestException("Bạn đã ứng tuyển vào vị trí này rồi");
-        }
+            CvFile cvFile = cvFileRepository.findById(request.getCvFileId())
+                    .orElseThrow(() -> new ResourceNotFoundException(
+                            "CV not found with id: " + request.getCvFileId()));
+            if (cvFile.getCandidateProfile() == null
+                    || !cvFile.getCandidateProfile().getId().equals(profile.getId())) {
+                throw new ForbiddenException("Bạn không có quyền sử dụng CV này để ứng tuyển");
+            }
 
-        // 5. Create and save
-        Application application = Application.builder()
-                .job(job)
-                .candidateProfile(profile)
-                .cvFile(cvFile)
-                .stage(ApplicationStage.APPLIED)
-                .build();
+            if (applicationRepository.existsByJobIdAndCandidateProfileId(
+                    request.getJobId(), profile.getId())) {
+                throw new BadRequestException("Bạn đã ứng tuyển vào vị trí này rồi");
+            }
 
-        Application saved = applicationRepository.save(application);
-        log.info("User {} applied to job {} (application {})",
-                currentUser.getEmail(), request.getJobId(), saved.getId());
+            Application application = Application.builder()
+                    .job(job)
+                    .candidateProfile(profile)
+                    .cvFile(cvFile)
+                    .stage(ApplicationStage.APPLIED)
+                    .build();
 
-        // ── Auto-trigger AI CV-JD matching (sync, non-blocking) ──
+            Application persisted = applicationRepository.save(application);
+            // Initialize lazy relations needed outside the transaction by AI matching
+            if (job.getSkills() != null) {
+                job.getSkills().size();
+            }
+            log.info("User {} applied to job {} (application {})",
+                    currentUser.getEmail(), request.getJobId(), persisted.getId());
+            return new ApplyResult(persisted, toResponse(persisted));
+        });
+
+        Application saved = created.application();
+
+        // 2. Outside DB transaction: run AI CV-JD matching (non-blocking)
         try {
             com.smarthire.backend.features.application.entity.ApplicationAiResult aiResult = aiService.matchCvWithJob(saved);
-            aiResult = aiResultRepository.save(aiResult);
-            saved.setAiResult(aiResult);
-            log.info("✅ Auto AI CV-JD match completed for application {} — score={}",
-                    saved.getId(), aiResult.getMatchScore());
+            if (aiResult != null) {
+                // 3. Short write transaction: persist AI match result
+                transactionTemplate.executeWithoutResult(status -> {
+                    Application managed = applicationRepository.findById(saved.getId()).orElse(null);
+                    if (managed != null) {
+                        aiResult.setApplication(managed);
+                        com.smarthire.backend.features.application.entity.ApplicationAiResult savedAi =
+                                aiResultRepository.save(aiResult);
+                        managed.setAiResult(savedAi);
+                        log.info("✅ Auto AI CV-JD match completed for application {} — score={}",
+                                managed.getId(), savedAi.getMatchScore());
+                    }
+                });
+            }
         } catch (Exception e) {
             log.warn("⚠️ Auto AI CV-JD match failed (non-blocking): {}", e.getMessage());
         }
 
-        return toResponse(saved);
+        return created.response();
     }
 
     // ── Get my applications (candidate) ──

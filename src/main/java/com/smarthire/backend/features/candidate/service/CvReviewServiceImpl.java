@@ -15,6 +15,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 @RequiredArgsConstructor
@@ -24,19 +25,22 @@ public class CvReviewServiceImpl implements CvReviewService {
     private final AiService aiService;
     private final AiCvReviewRepository cvReviewRepository;
     private final CvFileRepository cvFileRepository;
+    private final TransactionTemplate transactionTemplate;
 
     @Override
-    @Transactional
     public AiCvReview reviewCv(Long cvFileId) {
-        verifyCvOwnership(cvFileId);
+        // 1. Short read transaction: verify CV ownership
+        transactionTemplate.executeWithoutResult(status -> verifyCvOwnership(cvFileId));
         log.info("🤖 Triggering AI CV review for cvFileId={}", cvFileId);
 
-        // Gọi AI review
+        // 2. Outside DB transaction: call AI review
         AiCvReview review = aiService.reviewCvFile(cvFileId);
-        review = cvReviewRepository.save(review);
 
-        log.info("✅ CV review saved — id={}, rating={}", review.getId(), review.getOverallRating());
-        return review;
+        // 3. Short write transaction: persist review
+        AiCvReview saved = transactionTemplate.execute(status -> cvReviewRepository.save(review));
+
+        log.info("✅ CV review saved — id={}, rating={}", saved.getId(), saved.getOverallRating());
+        return saved;
     }
 
     @Override
@@ -48,23 +52,24 @@ public class CvReviewServiceImpl implements CvReviewService {
     }
 
     @Override
-    @Transactional(readOnly = true)
     public String optimizeCv(Long cvFileId) {
-        verifyCvOwnership(cvFileId);
+        // 1. Short read transaction: verify CV ownership and check optimization guard
+        transactionTemplate.executeWithoutResult(status -> {
+            verifyCvOwnership(cvFileId);
+            var latestReview = cvReviewRepository.findTopByCvFileIdOrderByCreatedAtDesc(cvFileId);
+            if (latestReview.isPresent()) {
+                String completenessJson = latestReview.get().getDataCompleteness();
+                if (completenessJson != null && completenessJson.contains("\"canOptimize\":false")) {
+                    log.warn("⛔ CV optimization blocked — CV has insufficient data (cvFileId={})", cvFileId);
+                    throw new BadRequestException(
+                        "CV thiếu thông tin nghiêm trọng. Vui lòng bổ sung thông tin đầy đủ trong CV Builder trước khi tối ưu."
+                    );
+                }
+            }
+        });
         log.info("🔧 Triggering AI CV optimization for cvFileId={}", cvFileId);
 
-        // Guard: Check if CV has sufficient data for optimization
-        var latestReview = cvReviewRepository.findTopByCvFileIdOrderByCreatedAtDesc(cvFileId);
-        if (latestReview.isPresent()) {
-            String completenessJson = latestReview.get().getDataCompleteness();
-            if (completenessJson != null && completenessJson.contains("\"canOptimize\":false")) {
-                log.warn("⛔ CV optimization blocked — CV has insufficient data (cvFileId={})", cvFileId);
-                throw new BadRequestException(
-                    "CV thiếu thông tin nghiêm trọng. Vui lòng bổ sung thông tin đầy đủ trong CV Builder trước khi tối ưu."
-                );
-            }
-        }
-
+        // 2. Outside DB transaction: call AI optimization
         return aiService.optimizeCv(cvFileId);
     }
 

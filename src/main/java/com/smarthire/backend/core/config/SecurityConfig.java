@@ -136,6 +136,7 @@ public class SecurityConfig {
         config.setAllowedOrigins(List.copyOf(origins));
         config.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
         config.setAllowedHeaders(List.of("*"));
+        config.setExposedHeaders(List.of("X-Total-Count", "X-Total-Pages", "X-Page", "X-Page-Size"));
         config.setAllowCredentials(true);
         config.setMaxAge(3600L);
 

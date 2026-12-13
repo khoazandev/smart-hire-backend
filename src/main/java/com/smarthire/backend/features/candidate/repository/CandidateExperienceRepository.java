@@ -9,4 +9,6 @@ import java.util.List;
 @Repository
 public interface CandidateExperienceRepository extends JpaRepository<CandidateExperience, Long> {
     List<CandidateExperience> findByCandidateProfileIdOrderByStartDateDesc(Long candidateProfileId);
+
+    boolean existsByCandidateProfileId(Long candidateProfileId);
 }

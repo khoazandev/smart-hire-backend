@@ -1,10 +1,10 @@
-# SmartHire Backend – API Documentation
+# SmartHire Backend — API Documentation
 
-> **Base URL:** `http://localhost:8080`
+> **Base URL:** `http://localhost:8080/api/v1` (Swagger UI in dev: `http://localhost:8080/swagger-ui.html`, disabled in `prod`)
 >
-> **Auth:** JWT Bearer token in `Authorization: Bearer <token>` header (unless marked 🔓 Public).
+> **Auth:** JWT Bearer token in `Authorization: Bearer <accessToken>` header (unless marked 🔓 Public).
 >
-> **Response wrapper:** Every response uses the same envelope:
+> **Response wrapper:** Most endpoints return the standard `ApiResponse<T>` envelope:
 >
 > ```json
 > {
@@ -12,8 +12,8 @@
 >   "code": "SUCCESS",
 >   "message": "optional message",
 >   "data": { ... },
->   "timestamp": "2025-01-01T00:00:00",   // only on errors
->   "errors": { "field": "message" }       // only on validation errors
+>   "timestamp": "2026-01-01T00:00:00",
+>   "errors": { "field": "message" }
 > }
 > ```
 
@@ -22,27 +22,26 @@
 ## Table of Contents
 
 1. [Enums Reference](#1-enums-reference)
-2. [Auth (`/api/auth`)](#2-auth)
-3. [User Profile (`/api/users`)](#3-user-profile)
-4. [Candidate Profile (`/api/candidate/profile`)](#4-candidate-profile)
-5. [Candidate Education (`/api/candidate/profile/educations`)](#5-candidate-education)
-6. [Candidate Experience (`/api/candidate/profile/experiences`)](#6-candidate-experience)
-7. [Candidate Projects (`/api/candidate/profile/projects`)](#7-candidate-projects)
-8. [Candidate Skills (`/api/candidate/profile/skills`)](#8-candidate-skills)
-9. [CV File Management (`/api/candidate/profile/cv-files`)](#9-cv-file-management)
-10. [Company (`/api/companies`)](#10-company)
-11. [Job (`/api/jobs`)](#11-job)
-12. [Public Jobs (`/api/jobs/public`)](#12-public-jobs)
-13. [Application (`/api/applications`)](#13-application)
-14. [Interview (`/api/interviews`)](#14-interview)
-15. [Admin Dashboard (`/api/admin/dashboard`)](#15-admin-dashboard)
+2. [Health (`/api/v1/health`)](#2-health)
+3. [Auth (`/api/v1/auth`)](#3-auth)
+4. [User Profile (`/api/v1/users`)](#4-user-profile)
+5. [Candidate Profile & Resume (`/api/v1/candidate/profile`)](#5-candidate-profile--resume)
+6. [CV Builder (`/api/v1/cv-builder`)](#6-cv-builder)
+7. [Company (`/api/v1/companies`)](#7-company)
+8. [Jobs (`/api/v1/jobs`) & Public Jobs (`/api/v1/public/jobs`)](#8-jobs--public-jobs)
+9. [Applications (`/api/v1/applications`) & Employer Pipeline (`/api/v1/employer/jobs`)](#9-applications--employer-pipeline)
+10. [Interviews (`/api/v1/interviews`)](#10-interviews)
+11. [Onboarding (`/api/v1/onboarding`) & Onboarding Documents (`/api/v1/onboarding-documents`)](#11-onboarding--onboarding-documents)
+12. [AI Services (`/api/v1/ai`)](#12-ai-services)
+13. [Notifications (`/api/v1/notifications`) & WebSocket STOMP (`/ws`)](#13-notifications--websocket-stomp)
+14. [Dashboards & CSV Reports (`/api/v1/dashboard`, `/api/v1/admin`)](#14-dashboards--csv-reports)
 
 ---
 
 ## 1. Enums Reference
 
 | Enum | Values |
-|---|---|
+| :--- | :--- |
 | `Role` | `CANDIDATE`, `HR`, `ADMIN` |
 | `Gender` | `MALE`, `FEMALE`, `OTHER` |
 | `JobType` | `FULL_TIME`, `PART_TIME`, `CONTRACT`, `INTERNSHIP` |
@@ -55,915 +54,255 @@
 | `CvFileType` | `PDF`, `DOCX` |
 | `CvSource` | `UPLOAD`, `BUILDER` |
 | `ProficiencyLevel` | `BEGINNER`, `INTERMEDIATE`, `ADVANCED`, `EXPERT` |
+| `DocumentType` | `ID_FRONT`, `ID_BACK`, `DEGREE`, `HEALTH_CHECK`, `PORTRAIT`, `BANK_INFO` |
+| `VerificationStatus` | `PENDING`, `VERIFIED`, `REJECTED` |
 
 ---
 
-## 2. Auth
+## 2. Health
 
-### POST `/api/auth/register`
+- `GET /api/v1/health` 🔓 Public — Service liveness check.
 
-🔓 Public
+---
 
-Register a new user.
+## 3. Auth
 
-**Request Body:**
+> Rate-limited endpoints (`AuthRateLimitInterceptor`): `/register`, `/login`, `/refresh-token`, `/forgot-password`, `/reset-password`, `/oauth/exchange` (returns HTTP `429` JSON `ApiResponse` when exceeded).
+
+### `POST /api/v1/auth/register` 🔓 Public
+Register a new `CANDIDATE` or `HR` account.
 
 ```json
 {
-  "email": "string (required, valid email, max 255)",
-  "password": "string (required, min 8)",
-  "fullName": "string (required, max 150)",
+  "email": "user@example.com",
+  "password": "string (required, 6-100 chars)",
+  "fullName": "John Doe (required, max 150)",
+  "phone": "string (optional)",
   "role": "CANDIDATE | HR"
 }
 ```
 
-**Response:** `201 Created`
-
+**Response (`201 Created`):**
 ```json
 {
   "success": true,
   "code": "SUCCESS",
   "message": "Registration successful",
   "data": {
-    "token": "jwt-string",
-    "refreshToken": "refresh-jwt-string",
+    "accessToken": "jwt-access-token",
+    "refreshToken": "jwt-refresh-token",
+    "tokenType": "Bearer",
     "userId": 1,
     "email": "user@example.com",
     "fullName": "John Doe",
-    "role": "CANDIDATE"
+    "role": "CANDIDATE",
+    "isOnboarded": false
   }
 }
 ```
 
----
+### `POST /api/v1/auth/login` 🔓 Public
+Authenticate with `email` and `password`. Returns `AuthResponse`.
 
-### POST `/api/auth/login`
+### `POST /api/v1/auth/refresh-token` 🔓 Public
+Body: `{ "refreshToken": "..." }`. Rotates and returns a new `AuthResponse`.
 
-🔓 Public
+### `POST /api/v1/auth/logout`
+Authenticated. Revokes the submitted `refreshToken` owned by the current user.
 
-**Request Body:**
+### `POST /api/v1/auth/forgot-password` 🔓 Public
+Body: `{ "email": "user@example.com" }`. Always returns uniform `200 OK` regardless of account existence.
 
-```json
-{
-  "email": "string (required, valid email)",
-  "password": "string (required)"
-}
-```
+### `POST /api/v1/auth/reset-password` 🔓 Public
+Body: `{ "token": "...", "newPassword": "..." }`.
 
-**Response:** `200 OK` — same `AuthResponse` shape as register.
+### `POST /api/v1/auth/change-password`
+Authenticated. Changes current user's password.
 
----
+### `GET /api/v1/auth/me`
+Authenticated. Returns current authenticated user info.
 
-### POST `/api/auth/refresh`
-
-🔓 Public
-
-**Request Body:**
-
-```json
-{
-  "refreshToken": "string (required)"
-}
-```
-
-**Response:** `200 OK` — same `AuthResponse` shape.
+### GitHub OAuth2 Flow 🔓 Public
+1. `GET /api/v1/auth/github` (legacy alias: `GET /api/auth/github`) — Sets `HttpOnly; SameSite=Lax` cookie `oauth_state` and redirects `302` to GitHub authorize URL.
+2. `GET /api/v1/auth/github/callback` (legacy alias: `GET /api/auth/github/callback`) — Validates `state` against cookie, issues a 60-second one-time code, and redirects to `${FRONTEND_URL}/oauth/github-success?code=<one-time-code>` (tokens are never placed in query strings).
+3. `POST /api/v1/auth/oauth/exchange` — Body: `{ "code": "<one-time-code>" }`. Atomically consumes the code once and returns `AuthResponse`.
 
 ---
 
-## 3. User Profile
+## 4. User Profile
 
 > Requires authentication.
 
-### GET `/api/users/me`
-
-Get current user profile.
-
-**Response:**
-
-```json
-{
-  "data": {
-    "id": 1,
-    "email": "string",
-    "fullName": "string",
-    "phone": "string | null",
-    "avatarUrl": "string | null",
-    "role": "CANDIDATE | HR | ADMIN",
-    "isActive": true,
-    "createdAt": "ISO datetime",
-    "updatedAt": "ISO datetime"
-  }
-}
-```
+- `GET /api/v1/users/me` — Get current user profile.
+- `PUT /api/v1/users/me` — Update `fullName`, `phone`.
+- `POST /api/v1/users/me/avatar` (`multipart/form-data`, field `file`) — Upload avatar image (magic-byte validated: JPEG/PNG/WebP).
 
 ---
 
-### PUT `/api/users/me`
-
-Update current user profile.
-
-**Request Body:**
-
-```json
-{
-  "fullName": "string (optional, max 150)",
-  "phone": "string (optional, max 20)"
-}
-```
-
-**Response:** Updated `UserProfileResponse`.
-
----
-
-### POST `/api/users/me/avatar`
-
-Upload avatar image.
-
-**Content-Type:** `multipart/form-data`
-
-| Field | Type | Description |
-|---|---|---|
-| `file` | `MultipartFile` | Image file |
-
-**Response:** Updated `UserProfileResponse`.
-
----
-
-## 4. Candidate Profile
+## 5. Candidate Profile & Resume
 
 > Requires `CANDIDATE` role.
 
-### GET `/api/candidate/profile/me`
+- `GET /api/v1/candidate/profile` — Get candidate profile.
+- `POST /api/v1/candidate/profile` — Create candidate profile.
+- `PUT /api/v1/candidate/profile` — Update candidate profile.
+- `GET|POST /api/v1/candidate/profile/educations`, `PUT|DELETE /api/v1/candidate/profile/educations/{id}`
+- `GET|POST /api/v1/candidate/profile/experiences`, `PUT|DELETE /api/v1/candidate/profile/experiences/{id}`
+- `GET|POST /api/v1/candidate/profile/projects`, `PUT|DELETE /api/v1/candidate/profile/projects/{id}`
+- `GET|POST /api/v1/candidate/profile/skills`, `PUT|DELETE /api/v1/candidate/profile/skills/{id}`
 
-Get the current candidate's full profile.
+### CV File Management (`/api/v1/candidate/profile/cv-files`)
+> Uploads validate real magic bytes (`%PDF-` for PDF; ZIP with `[Content_Types].xml` + `word/document.xml` for DOCX). Direct `/uploads/cv/**` static access is denied; files are downloaded only via authenticated endpoints with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
 
-**Response:**
-
-```json
-{
-  "data": {
-    "id": 1,
-    "userId": 10,
-    "fullName": "string",
-    "email": "string",
-    "phone": "string | null",
-    "dateOfBirth": "YYYY-MM-DD | null",
-    "gender": "MALE | FEMALE | OTHER | null",
-    "address": "string | null",
-    "bio": "string | null",
-    "avatarUrl": "string | null",
-    "educations": [ /* EducationDto[] */ ],
-    "experiences": [ /* ExperienceDto[] */ ],
-    "skills": [ /* SkillDto[] */ ],
-    "projects": [ /* ProjectDto[] */ ],
-    "cvFiles": [ /* CvFileDto[] */ ],
-    "createdAt": "ISO datetime",
-    "updatedAt": "ISO datetime"
-  }
-}
-```
+- `POST /api/v1/candidate/profile/cv-files` (`multipart/form-data`: `file`, optional `source=UPLOAD|BUILDER`)
+- `GET /api/v1/candidate/profile/cv-files`
+- `GET /api/v1/candidate/profile/cv-files/{id}`
+- `PUT /api/v1/candidate/profile/cv-files/{id}/primary`
+- `DELETE /api/v1/candidate/profile/cv-files/{id}`
+- `GET /api/v1/candidate/profile/cv-files/{id}/download`
 
 ---
 
-### PUT `/api/candidate/profile/me`
+## 6. CV Builder
 
-Update candidate profile.
+> Requires authentication (owner-checked).
 
-**Request Body:**
-
-```json
-{
-  "fullName": "string (optional, max 150)",
-  "phone": "string (optional, max 20)",
-  "dateOfBirth": "YYYY-MM-DD (optional)",
-  "gender": "MALE | FEMALE | OTHER (optional)",
-  "address": "string (optional, max 500)",
-  "bio": "string (optional, max 2000)"
-}
-```
-
-**Response:** Updated `CandidateProfileResponse`.
+- `GET /api/v1/cv-builder` — Get current candidate's primary CV Builder data.
+- `POST /api/v1/cv-builder` — Save/create CV Builder data.
+- `GET /api/v1/cv-builder/{cvFileId}` — Get CV Builder data for a specific CV owned by current user.
+- `PUT /api/v1/cv-builder/{cvFileId}` — Update CV Builder data for a specific CV owned by current user.
 
 ---
 
-## 5. Candidate Education
+## 7. Company
 
-> Requires `CANDIDATE` role.
-
-### POST `/api/candidate/profile/educations`
-
-**Request Body:**
-
-```json
-{
-  "schoolName": "string (required, max 255)",
-  "degree": "string (optional, max 255)",
-  "fieldOfStudy": "string (optional, max 255)",
-  "startDate": "YYYY-MM-DD (optional)",
-  "endDate": "YYYY-MM-DD (optional)",
-  "description": "string (optional, max 1000)"
-}
-```
-
-**Response:** `201 Created` — `CandidateProfileResponse` (full profile).
+- `GET /api/v1/companies` 🔓 Public — List companies.
+- `GET /api/v1/companies/{id}` 🔓 Public — Get company details.
+- `GET /api/v1/companies/my` (`HR` / `ADMIN`) — List companies owned by current user.
+- `POST /api/v1/companies` (`HR` / `ADMIN`) — Create company.
+- `PUT /api/v1/companies/{id}` (`HR` / `ADMIN`, owner) — Update company.
+- `POST /api/v1/companies/{id}/logo` (`HR` / `ADMIN`, owner, `multipart/form-data`: `file`) — Upload logo (JPEG/PNG/WebP).
+- `POST /api/v1/companies/{id}/cover` (`HR` / `ADMIN`, owner, `multipart/form-data`: `file`) — Upload cover (JPEG/PNG/WebP).
+- `DELETE /api/v1/companies/{id}` (`HR` / `ADMIN`, owner) — Delete company.
 
 ---
 
-### PUT `/api/candidate/profile/educations/{id}`
+## 8. Jobs & Public Jobs
 
-**Path:** `id` — Education record ID.
+### HR Job Management (`/api/v1/jobs`)
+- `POST /api/v1/jobs` (`HR` / `ADMIN`) — Create job.
+- `GET /api/v1/jobs/{id}` (Authenticated) — Get job by ID.
+- `GET /api/v1/jobs/my` (Authenticated) — List jobs created by current user.
+- `GET /api/v1/jobs/company/{companyId}` (Authenticated) — List jobs of a company.
+- `PUT /api/v1/jobs/{id}` (`HR` / `ADMIN`, owner) — Update job.
+- `PATCH /api/v1/jobs/{id}/status` (`HR` / `ADMIN`, owner) — Change status (`DRAFT` / `OPEN` / `CLOSED`).
+- `DELETE /api/v1/jobs/{id}` (`HR` / `ADMIN`, owner) — Delete job.
 
-**Request Body:** Same as create.
-
-**Response:** Updated `CandidateProfileResponse`.
-
----
-
-### DELETE `/api/candidate/profile/educations/{id}`
-
-**Response:** Updated `CandidateProfileResponse`.
-
----
-
-## 6. Candidate Experience
-
-> Requires `CANDIDATE` role.
-
-### POST `/api/candidate/profile/experiences`
-
-**Request Body:**
-
-```json
-{
-  "companyName": "string (required, max 255)",
-  "position": "string (required, max 255)",
-  "startDate": "YYYY-MM-DD (optional)",
-  "endDate": "YYYY-MM-DD (optional, null = currently working)",
-  "description": "string (optional, max 2000)"
-}
-```
-
-**Response:** `201 Created` — `CandidateProfileResponse`.
+### Public Jobs (`/api/v1/public/jobs`) 🔓 Public
+- `GET /api/v1/public/jobs` — Search/filter `OPEN` jobs with optional pagination:
+  - Query params: `keyword`, `location`, `jobLevel`, `jobType`, `salaryMin`, `salaryMax`, `page` (default `0`), `size` (default `50`, max `100`).
+  - Body: `ApiResponse<List<JobResponse>>`.
+  - Pagination response headers (CORS-exposed): `X-Total-Count`, `X-Total-Pages`, `X-Page`, `X-Page-Size`.
+- `GET /api/v1/public/jobs/{id}` — Get detail of an `OPEN` job (`404` for `DRAFT`/`CLOSED`).
 
 ---
 
-### PUT `/api/candidate/profile/experiences/{id}`
+## 9. Applications & Employer Pipeline
 
-**Request Body:** Same as create.
+### Candidate & Core Applications (`/api/v1/applications`)
+- `POST /api/v1/applications/apply` (`CANDIDATE`) — Apply to an `OPEN` job with own `cvFileId`.
+- `GET /api/v1/applications/me` (`CANDIDATE`) — List candidate's applications.
+- `DELETE /api/v1/applications/{id}` (`CANDIDATE`, owner, `APPLIED` stage only) — Withdraw application.
+- `GET /api/v1/applications/{id}` (Authenticated: applicant, job-owning HR, or ADMIN).
+- `GET /api/v1/applications/job/{jobId}?stage=...` (`HR` / `ADMIN`, job owner).
+- `PATCH /api/v1/applications/{id}/stage` (`HR` / `ADMIN`, job owner) — Change stage + emit WebSocket & notification.
 
-**Response:** Updated `CandidateProfileResponse`.
+### Employer Applicant Management & Smart Filter (`/api/v1/employer/jobs`)
+> Requires `HR` or `ADMIN` owning the job/company.
 
----
-
-### DELETE `/api/candidate/profile/experiences/{id}`
-
-**Response:** Updated `CandidateProfileResponse`.
-
----
-
-## 7. Candidate Projects
-
-> Requires `CANDIDATE` role.
-
-### POST `/api/candidate/profile/projects`
-
-**Request Body:**
-
-```json
-{
-  "projectName": "string (required, max 255)",
-  "description": "string (optional, max 2000)",
-  "url": "string (optional, max 500)",
-  "startDate": "YYYY-MM-DD (optional)",
-  "endDate": "YYYY-MM-DD (optional)"
-}
-```
-
-**Response:** `201 Created` — `CandidateProfileResponse`.
+- `GET /api/v1/employer/jobs/applications/all` — List all applications across employer's jobs.
+- `GET /api/v1/employer/jobs/{jobId}/applicants` — Paginated applicant list (`page`, `size`, `search`, `sortBy`).
+- `GET /api/v1/employer/jobs/{jobId}/applicants/{applicantId}` — Applicant detail (runs AI match outside DB transaction if missing).
+- `GET /api/v1/employer/jobs/{jobId}/applicants/{applicantId}/cv` — Authenticated private CV download (`attachment`, `nosniff`).
+- `PATCH /api/v1/employer/jobs/{jobId}/applicants/{applicantId}/stage` — Update applicant stage.
+- `POST /api/v1/employer/jobs/{jobId}/applicants/{applicantId}/notes` — Add internal HR note.
+- `POST /api/v1/employer/jobs/{jobId}/applicants/{applicantId}/re-analyze` — Re-run AI CV–JD analysis.
+- `POST /api/v1/employer/jobs/{jobId}/smart-filter` — Run 2-phase Gemini Smart Filter (AI calls executed outside DB transactions).
+- `GET /api/v1/employer/jobs/{jobId}/smart-filter/{sessionId}` — Get Smart Filter session results.
+- `GET /api/v1/employer/jobs/{jobId}/smart-filter/history` — List Smart Filter history for a job.
 
 ---
 
-### PUT `/api/candidate/profile/projects/{id}`
+## 10. Interviews
 
-**Request Body:** Same as create.
-
-**Response:** Updated `CandidateProfileResponse`.
-
----
-
-### DELETE `/api/candidate/profile/projects/{id}`
-
-**Response:** Updated `CandidateProfileResponse`.
-
----
-
-## 8. Candidate Skills
-
-> Requires `CANDIDATE` role.
-
-### POST `/api/candidate/profile/skills`
-
-**Request Body:**
-
-```json
-{
-  "skillName": "string (required, max 100)",
-  "proficiencyLevel": "BEGINNER | INTERMEDIATE | ADVANCED | EXPERT (required)"
-}
-```
-
-**Response:** `201 Created` — `CandidateProfileResponse`.
+- `POST /api/v1/interviews` (`HR` / `ADMIN`, job owner) — Schedule interview & email candidate.
+- `GET /api/v1/interviews/{id}` (Authenticated: creator, applicant, job owner, or ADMIN).
+- `GET /api/v1/interviews/application/{applicationId}` (Authenticated, authorized).
+- `GET /api/v1/interviews/my` (Authenticated) — List interviews created by current user.
+- `PUT /api/v1/interviews/{id}` (`HR` / `ADMIN`, owner) — Update interview room.
+- `PATCH /api/v1/interviews/{id}/status` (`HR` / `ADMIN`, owner) — Body `{ "status": "SCHEDULED|IN_PROGRESS|COMPLETED|CANCELLED" }`.
+- `DELETE /api/v1/interviews/{id}` (`HR` / `ADMIN`, owner) — Delete interview room.
+- `GET /api/v1/interviews/application/{applicationId}/generate-questions` (`HR` / `ADMIN`, job owner) — Generate AI interview questions.
+- `POST /api/v1/interviews/evaluate-answer` (Authenticated) — Body `{ "jobTitle", "question", "answer" }`. Evaluate virtual interview answer.
 
 ---
 
-### PUT `/api/candidate/profile/skills/{id}`
+## 11. Onboarding & Onboarding Documents
 
-**Request Body:** Same as create.
-
-**Response:** Updated `CandidateProfileResponse`.
-
----
-
-### DELETE `/api/candidate/profile/skills/{id}`
-
-**Response:** Updated `CandidateProfileResponse`.
-
----
-
-## 9. CV File Management
-
-> Requires `CANDIDATE` role.
-
-### POST `/api/candidate/profile/cv-files`
-
-Upload a CV file (PDF or DOCX). First upload is automatically set as primary.
-
-**Content-Type:** `multipart/form-data`
-
-| Field | Type | Description |
-|---|---|---|
-| `file` | `MultipartFile` | PDF or DOCX file |
-
-**Response:** `201 Created`
-
-```json
-{
-  "data": {
-    "id": 1,
-    "fileName": "resume.pdf",
-    "fileType": "PDF | DOCX",
-    "fileSize": 102400,
-    "source": "UPLOAD | BUILDER",
-    "isPrimary": true,
-    "createdAt": "ISO datetime",
-    "downloadUrl": "string"
-  }
-}
-```
-
----
-
-### GET `/api/candidate/profile/cv-files`
-
-List all CV files of the current candidate (newest first).
-
-**Response:** `CvFileResponse[]`
-
----
-
-### GET `/api/candidate/profile/cv-files/{id}`
-
-Get detail of a specific CV file.
-
-**Response:** `CvFileResponse`
-
----
-
-### PUT `/api/candidate/profile/cv-files/{id}/primary`
-
-Set a CV as primary.
-
-**Response:** Updated `CvFileResponse`.
-
----
-
-### DELETE `/api/candidate/profile/cv-files/{id}`
-
-Delete a CV file. **Cannot delete the primary CV.**
-
-**Response:** `200 OK` — `data: null`
-
----
-
-### GET `/api/candidate/profile/cv-files/{id}/download`
-
-Download the CV file.
-
-**Response:** Binary file stream (`application/octet-stream`), with `Content-Disposition: attachment`.
-
----
-
-## 10. Company
-
-> Requires authentication (typically `HR` role).
-
-### POST `/api/companies`
-
-Create a company.
-
-**Request Body:**
-
-```json
-{
-  "name": "string (required, max 255)",
-  "description": "string (optional, max 2000)",
-  "website": "string (optional, max 255)",
-  "industry": "string (optional, max 255)",
-  "companySize": "STARTUP | SMALL | MEDIUM | LARGE | ENTERPRISE (optional)",
-  "address": "string (optional, max 500)",
-  "contactEmail": "string (optional, valid email)",
-  "contactPhone": "string (optional, max 20)"
-}
-```
-
-**Response:** `201 Created`
-
-```json
-{
-  "data": {
-    "id": 1,
-    "name": "string",
-    "description": "string | null",
-    "website": "string | null",
-    "industry": "string | null",
-    "companySize": "STARTUP | ... | ENTERPRISE | null",
-    "address": "string | null",
-    "contactEmail": "string | null",
-    "contactPhone": "string | null",
-    "logoUrl": "string | null",
-    "ownerId": 10,
-    "ownerName": "HR User",
-    "createdAt": "ISO datetime",
-    "updatedAt": "ISO datetime"
-  }
-}
-```
-
----
-
-### GET `/api/companies/{id}`
-
-Get company by ID.
-
----
-
-### GET `/api/companies`
-
-List all companies.
-
----
-
-### GET `/api/companies/my`
-
-List companies owned by the current user.
-
----
-
-### PUT `/api/companies/{id}`
-
-Update a company.
-
-**Request Body:** Same fields as create (all optional).
-
----
-
-### POST `/api/companies/{id}/logo`
-
-Upload company logo.
-
-**Content-Type:** `multipart/form-data`
-
-| Field | Type | Description |
-|---|---|---|
-| `file` | `MultipartFile` | Image file |
-
-**Response:** Updated `CompanyResponse`.
-
----
-
-### DELETE `/api/companies/{id}`
-
-Delete a company.
-
-**Response:** `data: null`
-
----
-
-## 11. Job
-
-> Requires authentication (typically `HR` role).
-
-### POST `/api/jobs`
-
-Create a job posting.
-
-**Request Body:**
-
-```json
-{
-  "companyId": 1,
-  "title": "string (required, max 255)",
-  "description": "string (optional)",
-  "requirements": "string (optional)",
-  "benefits": "string (optional)",
-  "jobType": "FULL_TIME | PART_TIME | CONTRACT | INTERNSHIP (required)",
-  "jobLevel": "INTERN | JUNIOR | MID | SENIOR | LEAD | MANAGER (required)",
-  "location": "string (optional, max 255)",
-  "isRemote": false,
-  "salaryMin": 1000.00,
-  "salaryMax": 2000.00,
-  "salaryCurrency": "string (optional, max 10, default: VND)",
-  "deadline": "YYYY-MM-DD (optional)",
-  "skills": [
-    {
-      "skillName": "string (required)",
-      "skillType": "MUST_HAVE | NICE_TO_HAVE (required)"
-    }
-  ]
-}
-```
-
-**Response:** `201 Created`
-
-```json
-{
-  "data": {
-    "id": 1,
-    "companyId": 1,
-    "companyName": "string",
-    "companyLogoUrl": "string | null",
-    "createdBy": 10,
-    "title": "string",
-    "description": "string | null",
-    "requirements": "string | null",
-    "benefits": "string | null",
-    "jobType": "FULL_TIME",
-    "jobLevel": "SENIOR",
-    "location": "string | null",
-    "isRemote": false,
-    "salaryMin": 1000.00,
-    "salaryMax": 2000.00,
-    "salaryCurrency": "VND",
-    "deadline": "YYYY-MM-DD | null",
-    "status": "DRAFT | OPEN | CLOSED",
-    "skills": [
-      { "skillName": "Java", "skillType": "MUST_HAVE" }
-    ],
-    "createdAt": "ISO datetime",
-    "updatedAt": "ISO datetime"
-  }
-}
-```
-
----
-
-### GET `/api/jobs/{id}`
-
-Get job by ID.
-
----
-
-### GET `/api/jobs/my`
-
-List jobs created by the current user.
-
----
-
-### GET `/api/jobs/company/{companyId}`
-
-List all jobs of a company.
-
----
-
-### PUT `/api/jobs/{id}`
-
-Update a job.
-
-**Request Body:** Same fields as `CreateJobRequest` (all optional).
-
----
-
-### PATCH `/api/jobs/{id}/status`
-
-Change job status.
-
-**Request Body:**
-
-```json
-{
-  "status": "DRAFT | OPEN | CLOSED"
-}
-```
-
----
-
-### DELETE `/api/jobs/{id}`
-
-Delete a job.
-
-**Response:** `data: null`
-
----
-
-## 12. Public Jobs
-
-🔓 Public (no auth required)
-
-### GET `/api/jobs/public`
-
-Search/filter open jobs.
-
-**Query Parameters (all optional):**
-
-| Param | Type | Description |
-|---|---|---|
-| `keyword` | `string` | Search in title/description |
-| `location` | `string` | Filter by location |
-| `jobLevel` | `string` | Enum: `INTERN`, `JUNIOR`, `MID`, `SENIOR`, `LEAD`, `MANAGER` |
-| `jobType` | `string` | Enum: `FULL_TIME`, `PART_TIME`, `CONTRACT`, `INTERNSHIP` |
-| `salaryMin` | `number` | Minimum salary |
-| `salaryMax` | `number` | Maximum salary |
-
-**Response:** `JobResponse[]`
-
----
-
-### GET `/api/jobs/public/{id}`
-
-Get public job detail.
-
-**Response:** `JobResponse`
-
----
-
-## 13. Application
-
+### Candidate Onboarding (`/api/v1/onboarding`)
 > Requires authentication.
 
-### GET `/api/applications/{id}`
+- `POST /api/v1/onboarding/upload-cv` (`multipart/form-data`: `file`) — Upload CV for onboarding & initialize parse record.
+- `GET /api/v1/onboarding/parse-status/{cv_file_id}` — Owner-checked. Runs/returns AI CV parsing outside DB transaction.
+- `POST /api/v1/onboarding/complete` — **Idempotent**: marks user onboarded and upserts profile fields without duplicating existing skills, experiences, or educations on repeated calls.
 
-Get application by ID.
+### Onboarding Documents (`/api/v1/onboarding-documents`)
+> Direct `/uploads/onboarding_docs/**` static access is denied.
 
-**Response:**
-
-```json
-{
-  "data": {
-    "id": 1,
-    "jobId": 5,
-    "jobTitle": "string",
-    "companyName": "string",
-    "candidateId": 10,
-    "candidateName": "string",
-    "candidateEmail": "string",
-    "stage": "APPLIED | SCREENING | INTERVIEW | OFFER | HIRED | REJECTED",
-    "appliedAt": "ISO datetime",
-    "updatedAt": "ISO datetime"
-  }
-}
-```
+- `POST /api/v1/onboarding-documents/application/{applicationId}` (`CANDIDATE`/`HR`/`ADMIN`, authorized; `multipart/form-data`: `file`, `type`) — Upload document (magic-byte validated); runs FPT AI CCCD OCR outside DB transaction for `ID_FRONT`/`ID_BACK`.
+- `GET /api/v1/onboarding-documents/application/{applicationId}` (`CANDIDATE`/`HR`/`ADMIN`, authorized).
+- `GET /api/v1/onboarding-documents/{id}/download` (`CANDIDATE`/`HR`/`ADMIN`, authorized; `attachment`, `nosniff`).
+- `PUT /api/v1/onboarding-documents/{id}/status` (`HR`/`ADMIN`, job owner) — Approve/reject document.
 
 ---
 
-### GET `/api/applications/job/{jobId}`
+## 12. AI Services
 
-List applications for a specific job.
-
-**Query Parameters:**
-
-| Param | Type | Description |
-|---|---|---|
-| `stage` | `string` (optional) | Filter by `ApplicationStage` enum value |
-
-**Response:** `ApplicationResponse[]`
+- `POST /api/v1/ai/cv-jd-match` — Trigger CV–JD match for an `applicationId` (owner/HR/ADMIN checked; AI runs outside DB transaction).
+- `GET /api/v1/ai/cv-jd-match/{applicationId}` — Get match result.
+- `GET /api/v1/ai/cv-jd-match/job/{jobId}` — Get all match results for a job (`HR`/`ADMIN`, owner).
+- `POST /api/v1/ai/cv-jd-match/{applicationId}/re-analyze` — Force re-analyze CV–JD match.
+- `POST /api/v1/ai/cv-review/{cvFileId}` — Trigger AI CV review (owner/ADMIN; AI runs outside DB transaction).
+- `GET /api/v1/ai/cv-review/{cvFileId}` — Get latest CV review.
+- `POST /api/v1/ai/cv-review/{cvFileId}/optimize` — Trigger AI CV optimization (owner/ADMIN; AI runs outside DB transaction).
 
 ---
 
-### PATCH `/api/applications/{id}/stage`
+## 13. Notifications & WebSocket STOMP
 
-Change application stage.
+### REST (`/api/v1/notifications`)
+- `GET /api/v1/notifications?page=0&size=20` (size capped at 100) — Paginated notifications.
+- `GET /api/v1/notifications/unread-count` — Unread count.
+- `PATCH /api/v1/notifications/{id}/read` — Mark notification as read (owner-checked).
+- `PATCH /api/v1/notifications/read-all` — Mark all notifications as read.
 
-**Request Body:**
-
-```json
-{
-  "stage": "APPLIED | SCREENING | INTERVIEW | OFFER | HIRED | REJECTED (required)"
-}
-```
-
-**Response:** Updated `ApplicationResponse`.
-
----
-
-## 14. Interview
-
-> Requires authentication.
-
-### POST `/api/interviews`
-
-Schedule an interview.
-
-**Request Body:**
-
-```json
-{
-  "applicationId": 1,
-  "interviewerName": "string (required, max 255)",
-  "scheduledAt": "ISO datetime (required)",
-  "durationMinutes": 60,
-  "interviewType": "string (optional, max 100)",
-  "location": "string (optional, max 500)",
-  "meetingLink": "string (optional, max 500)",
-  "notes": "string (optional, max 2000)"
-}
-```
-
-**Response:** `201 Created`
-
-```json
-{
-  "data": {
-    "id": 1,
-    "applicationId": 1,
-    "jobTitle": "string",
-    "candidateName": "string",
-    "interviewerName": "string",
-    "scheduledAt": "ISO datetime",
-    "durationMinutes": 60,
-    "interviewType": "string | null",
-    "location": "string | null",
-    "meetingLink": "string | null",
-    "notes": "string | null",
-    "status": "SCHEDULED | IN_PROGRESS | COMPLETED | CANCELLED",
-    "feedback": "string | null",
-    "rating": 0,
-    "createdAt": "ISO datetime",
-    "updatedAt": "ISO datetime"
-  }
-}
-```
+### WebSocket STOMP (`/ws`, SockJS enabled)
+- `CONNECT` requires `Authorization: Bearer <accessToken>` native STOMP header; invalid/expired tokens or disabled accounts are rejected.
+- `SUBSCRIBE` authorization (`WebSocketAuthInterceptor`):
+  - `/user/queue/notifications` — Allowed (resolved by Spring to the authenticated user).
+  - `/user/{userId}/queue/notifications` — Allowed **only** when `{userId}` matches the authenticated user's ID.
+  - `/topic/jobs/{jobId}/applications` — Allowed **only** for `ADMIN` or `HR` owning the job/company.
+  - All other `/user/**`, `/topic/**`, `/queue/**` destinations are denied.
 
 ---
 
-### GET `/api/interviews/{id}`
+## 14. Dashboards & CSV Reports
 
-Get interview by ID.
-
----
-
-### GET `/api/interviews/application/{applicationId}`
-
-List interviews for an application.
-
----
-
-### GET `/api/interviews/my`
-
-List interviews of the current user.
-
----
-
-### PUT `/api/interviews/{id}`
-
-Update an interview.
-
-**Request Body:**
-
-```json
-{
-  "interviewerName": "string (optional, max 255)",
-  "scheduledAt": "ISO datetime (optional)",
-  "durationMinutes": 60,
-  "interviewType": "string (optional, max 100)",
-  "location": "string (optional, max 500)",
-  "meetingLink": "string (optional, max 500)",
-  "notes": "string (optional, max 2000)",
-  "feedback": "string (optional, max 2000)",
-  "rating": 5
-}
-```
-
----
-
-### PATCH `/api/interviews/{id}/status`
-
-Change interview status.
-
-**Request Body:**
-
-```json
-{
-  "status": "SCHEDULED | IN_PROGRESS | COMPLETED | CANCELLED"
-}
-```
-
----
-
-### DELETE `/api/interviews/{id}`
-
-Delete an interview.
-
-**Response:** `data: null`
-
----
-
-## 15. Admin Dashboard
-
-> Requires `ADMIN` role.
-
-### GET `/api/admin/dashboard/overview`
-
-Get platform-wide statistics.
-
-**Response:**
-
-```json
-{
-  "data": {
-    "totalUsers": 100,
-    "totalCandidates": 70,
-    "totalHrUsers": 25,
-    "totalAdmins": 5,
-    "activeUsers": 90,
-    "inactiveUsers": 10,
-    "totalJobs": 50,
-    "openJobs": 30,
-    "closedJobs": 15,
-    "draftJobs": 5,
-    "totalCompanies": 20,
-    "totalApplications": 200,
-    "stageFunnel": [
-      { "stage": "APPLIED", "count": 100, "percentage": 50.0 },
-      { "stage": "SCREENING", "count": 40, "percentage": 20.0 },
-      { "stage": "INTERVIEW", "count": 30, "percentage": 15.0 },
-      { "stage": "OFFER", "count": 15, "percentage": 7.5 },
-      { "stage": "HIRED", "count": 10, "percentage": 5.0 },
-      { "stage": "REJECTED", "count": 5, "percentage": 2.5 }
-    ],
-    "hireRate": 5.0,
-    "rejectRate": 2.5
-  }
-}
-```
-
----
-
-## Error Responses
-
-### Validation Error — `400 Bad Request`
-
-```json
-{
-  "success": false,
-  "code": "VALIDATION_ERROR",
-  "message": "Validation failed",
-  "timestamp": "ISO datetime",
-  "errors": {
-    "email": "Email is required",
-    "password": "Password must be at least 8 characters"
-  }
-}
-```
-
-### Unauthorized — `401 Unauthorized`
-
-```json
-{
-  "success": false,
-  "code": "UNAUTHORIZED",
-  "message": "Invalid or expired token",
-  "timestamp": "ISO datetime"
-}
-```
-
-### Not Found — `404 Not Found`
-
-```json
-{
-  "success": false,
-  "code": "NOT_FOUND",
-  "message": "Resource not found",
-  "timestamp": "ISO datetime"
-}
-```
-
-### Conflict — `409 Conflict`
-
-```json
-{
-  "success": false,
-  "code": "CONFLICT",
-  "message": "Email already registered",
-  "timestamp": "ISO datetime"
-}
-```
+- `GET /api/v1/dashboard/candidate/overview` (`CANDIDATE` / `ADMIN`) — Candidate stats, stage breakdown, upcoming interviews, profile completeness.
+- `GET /api/v1/dashboard/hr/overview` (`HR` / `ADMIN`) — HR hiring funnel, weekly trend, top jobs, pass rates, recent activity.
+- `GET /api/v1/dashboard/hr/jobs/{jobId}/stats` (`HR` owner / `ADMIN`) — Per-job aggregated funnel stats.
+- `GET /api/v1/dashboard/reports/applications/csv` (`HR` / `ADMIN`) — Export HR applications CSV (formula-injection protected).
+- `GET /api/v1/dashboard/reports/jobs/csv` (`HR` / `ADMIN`) — Export HR jobs CSV (formula-injection protected).
+- `GET /api/v1/admin/dashboard/overview` (`ADMIN`) — Platform-wide aggregated overview.
+- `GET /api/v1/admin/reports/applications/csv` (`ADMIN`) — Export all applications CSV.
+- `GET /api/v1/admin/reports/jobs/csv` (`ADMIN`) — Export all jobs CSV.

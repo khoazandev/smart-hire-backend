@@ -59,7 +59,12 @@ public class JobSpecifications {
                 predicates.add(cb.lessThanOrEqualTo(root.get("salaryMin"), salaryMax));
             }
 
-            query.orderBy(cb.desc(root.get("createdAt")));
+            if (query != null
+                    && query.getResultType() != Long.class
+                    && query.getResultType() != long.class
+                    && query.getOrderList().isEmpty()) {
+                query.orderBy(cb.desc(root.get("createdAt")));
+            }
             return cb.and(predicates.toArray(new Predicate[0]));
         };
     }

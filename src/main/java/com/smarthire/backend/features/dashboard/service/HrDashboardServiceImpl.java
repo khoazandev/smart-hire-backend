@@ -44,8 +44,8 @@ public class HrDashboardServiceImpl implements HrDashboardService {
         long closedJobs = jobRepository.countByCreatedByIdAndStatus(userId, JobStatus.CLOSED);
         long draftJobs = jobRepository.countByCreatedByIdAndStatus(userId, JobStatus.DRAFT);
 
-        // Get all jobs by this HR, then get all applications
-        List<Job> jobs = jobRepository.findByCreatedByIdOrderByCreatedAtDesc(userId);
+        // Get all jobs by this HR (with company fetched to avoid N+1), then get all applications
+        List<Job> jobs = jobRepository.findByCreatedByIdWithCompany(userId);
         List<Long> jobIds = jobs.stream().map(Job::getId).toList();
 
         List<Application> allApps = jobIds.isEmpty()
@@ -104,13 +104,22 @@ public class HrDashboardServiceImpl implements HrDashboardService {
             throw new ForbiddenException("You do not have permission to view stats for this job");
         }
 
-        List<Application> apps = applicationRepository.findByJobIdOrderByAppliedAtDesc(jobId);
-        long totalApplications = apps.size();
+        // Aggregate stage counts directly in DB via GROUP BY
+        Map<ApplicationStage, Long> stageCounts = new EnumMap<>(ApplicationStage.class);
+        long totalApplications = 0L;
+        for (Object[] row : applicationRepository.countGroupByStageByJobId(jobId)) {
+            ApplicationStage stage = (ApplicationStage) row[0];
+            long count = ((Number) row[1]).longValue();
+            if (stage != null) {
+                stageCounts.put(stage, count);
+            }
+            totalApplications += count;
+        }
 
-        List<StageFunnelItem> stageFunnel = buildFunnel(apps, totalApplications);
+        List<StageFunnelItem> stageFunnel = buildFunnelFromCounts(stageCounts, totalApplications);
 
-        long hiredCount = countByStage(apps, ApplicationStage.HIRED);
-        long rejectedCount = countByStage(apps, ApplicationStage.REJECTED);
+        long hiredCount = stageCounts.getOrDefault(ApplicationStage.HIRED, 0L);
+        long rejectedCount = stageCounts.getOrDefault(ApplicationStage.REJECTED, 0L);
 
         double hireRate = totalApplications > 0
                 ? Math.round(hiredCount * 10000.0 / totalApplications) / 100.0 : 0.0;
@@ -134,7 +143,10 @@ public class HrDashboardServiceImpl implements HrDashboardService {
         Map<ApplicationStage, Long> countMap = apps.stream()
                 .filter(a -> a.getStage() != null)
                 .collect(Collectors.groupingBy(Application::getStage, Collectors.counting()));
+        return buildFunnelFromCounts(countMap, total);
+    }
 
+    private List<StageFunnelItem> buildFunnelFromCounts(Map<ApplicationStage, Long> countMap, long total) {
         return Arrays.stream(ApplicationStage.values())
                 .map(stage -> {
                     long count = countMap.getOrDefault(stage, 0L);

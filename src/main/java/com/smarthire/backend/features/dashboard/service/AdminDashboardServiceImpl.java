@@ -1,6 +1,5 @@
 package com.smarthire.backend.features.dashboard.service;
 
-import com.smarthire.backend.features.application.entity.Application;
 import com.smarthire.backend.features.application.repository.ApplicationRepository;
 import com.smarthire.backend.features.auth.repository.UserRepository;
 import com.smarthire.backend.features.company.repository.CompanyRepository;
@@ -16,9 +15,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Arrays;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
@@ -51,16 +50,24 @@ public class AdminDashboardServiceImpl implements AdminDashboardService {
         // ── Companies ──
         long totalCompanies = companyRepository.count();
 
-        // ── Applications ──
-        List<Application> allApps = applicationRepository.findAll();
-        long totalApplications = allApps.size();
+        // ── Applications (aggregated in DB via GROUP BY) ──
+        Map<ApplicationStage, Long> stageCounts = new EnumMap<>(ApplicationStage.class);
+        long totalApplications = 0L;
+        for (Object[] row : applicationRepository.countGroupByStage()) {
+            ApplicationStage stage = (ApplicationStage) row[0];
+            long count = ((Number) row[1]).longValue();
+            if (stage != null) {
+                stageCounts.put(stage, count);
+            }
+            totalApplications += count;
+        }
 
         // Build funnel
-        List<StageFunnelItem> stageFunnel = buildFunnel(allApps, totalApplications);
+        List<StageFunnelItem> stageFunnel = buildFunnel(stageCounts, totalApplications);
 
         // Rates
-        long hiredCount    = countByStage(allApps, ApplicationStage.HIRED);
-        long rejectedCount = countByStage(allApps, ApplicationStage.REJECTED);
+        long hiredCount    = stageCounts.getOrDefault(ApplicationStage.HIRED, 0L);
+        long rejectedCount = stageCounts.getOrDefault(ApplicationStage.REJECTED, 0L);
 
         double hireRate = totalApplications > 0
                 ? Math.round(hiredCount * 10000.0 / totalApplications) / 100.0 : 0.0;
@@ -88,11 +95,7 @@ public class AdminDashboardServiceImpl implements AdminDashboardService {
 
     // ── Helpers ──
 
-    private List<StageFunnelItem> buildFunnel(List<Application> apps, long total) {
-        Map<ApplicationStage, Long> countMap = apps.stream()
-                .filter(a -> a.getStage() != null)
-                .collect(Collectors.groupingBy(Application::getStage, Collectors.counting()));
-
+    private List<StageFunnelItem> buildFunnel(Map<ApplicationStage, Long> countMap, long total) {
         return Arrays.stream(ApplicationStage.values())
                 .map(stage -> {
                     long count = countMap.getOrDefault(stage, 0L);
@@ -105,9 +108,5 @@ public class AdminDashboardServiceImpl implements AdminDashboardService {
                             .build();
                 })
                 .toList();
-    }
-
-    private long countByStage(List<Application> apps, ApplicationStage stage) {
-        return apps.stream().filter(a -> a.getStage() == stage).count();
     }
 }

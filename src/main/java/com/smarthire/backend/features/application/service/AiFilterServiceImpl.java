@@ -29,6 +29,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.file.Path;
 import java.time.LocalDateTime;
@@ -47,128 +48,199 @@ public class AiFilterServiceImpl implements AiFilterService {
     private final AiFilterResultRepository filterResultRepository;
     private final UserRepository userRepository;
     private final FileStorageService fileStorageService;
+    private final TransactionTemplate transactionTemplate;
     private final ObjectMapper objectMapper = new ObjectMapper();
+
+    private record JobSnapshot(
+            Long jobId,
+            String title,
+            String description,
+            String requirements,
+            String skills,
+            String jobLevel
+    ) {}
+
+    private record CandidateSnapshot(
+            Long applicationId,
+            String name,
+            String currentTitle,
+            String summary,
+            int yearsOfExperience,
+            String cvFilePath,
+            String cvFileName
+    ) {}
+
+    private record FilterInitContext(
+            Long sessionId,
+            JobSnapshot job,
+            List<CandidateSnapshot> candidates,
+            String conditionsJson
+    ) {}
 
     // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     //  PUBLIC API
     // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
     @Override
-    @Transactional
     public FilterSessionResponse runFilter(Long jobId, Long employerId, RunFilterRequest conditions) {
         log.info("🤖 Smart Filter — jobId={}, employerId={}", jobId, employerId);
 
-        // 1. Validate
-        Job job = jobRepository.findById(jobId)
-                .orElseThrow(() -> new ResourceNotFoundException("Job", jobId));
+        // 1. Short write transaction: validate, snapshot job + candidates, create session
+        FilterInitContext ctx = transactionTemplate.execute(status -> {
+            Job job = jobRepository.findById(jobId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Job", jobId));
 
-        if (!job.getCreatedBy().getId().equals(employerId)) {
-            throw new ForbiddenException("Bạn không có quyền lọc CV cho tin tuyển dụng này.");
-        }
-
-        if (job.getDescription() == null || job.getDescription().isBlank()) {
-            throw new BadRequestException("Tin tuyển dụng phải có mô tả công việc (JD) trước khi chạy AI filter.");
-        }
-
-        List<Application> applications = applicationRepository.findByJobIdOrderByAppliedAtDesc(jobId);
-        if (applications.isEmpty()) {
-            throw new BadRequestException("Chưa có ứng viên nào ứng tuyển vào vị trí này.");
-        }
-
-        User employer = userRepository.findById(employerId)
-                .orElseThrow(() -> new ResourceNotFoundException("User", employerId));
-
-        // 2. Create session
-        String conditionsJson = serializeConditions(conditions);
-        AiFilterSession session = AiFilterSession.builder()
-                .job(job)
-                .createdBy(employer)
-                .status(FilterStatus.PENDING)
-                .totalCandidates(applications.size())
-                .filterConditions(conditionsJson)
-                .build();
-        session = filterSessionRepository.save(session);
-
-        try {
-            // 3. Phase 1 — Pre-filter
-            session.setStatus(FilterStatus.PRE_FILTERING);
-            filterSessionRepository.save(session);
-
-            Map<Long, PreFilterEntry> preFilterResults = runPreFilter(job, applications, conditionsJson);
-
-            // Save pre-filter results
-            Map<Long, AiFilterResult> savedResultsByAppId = new HashMap<>();
-            List<Long> suitableAppIds = new ArrayList<>();
-            for (Application app : applications) {
-                PreFilterEntry entry = preFilterResults.getOrDefault(app.getId(), new PreFilterEntry("NEEDS_REVIEW", ""));
-                String classification = entry.classification();
-
-                AiFilterResult result = AiFilterResult.builder()
-                        .filterSession(session)
-                        .application(app)
-                        .phase(FilterPhase.PRE_FILTER)
-                        .classification(mapPreFilterClassification(classification))
-                        .confidence(FilterConfidence.MEDIUM)
-                        .preFilterReason(entry.reason())
-                        .build();
-                result = filterResultRepository.save(result);
-                savedResultsByAppId.put(app.getId(), result);
-
-                if ("SUITABLE".equals(classification) || "NEEDS_REVIEW".equals(classification)) {
-                    suitableAppIds.add(app.getId());
-                }
+            if (job.getCreatedBy() == null || !job.getCreatedBy().getId().equals(employerId)) {
+                throw new ForbiddenException("Bạn không có quyền lọc CV cho tin tuyển dụng này.");
             }
 
-            int notSuitableCount = applications.size() - suitableAppIds.size();
-            session.setNotSuitableCount(notSuitableCount);
-            filterSessionRepository.save(session);
+            if (job.getDescription() == null || job.getDescription().isBlank()) {
+                throw new BadRequestException("Tin tuyển dụng phải có mô tả công việc (JD) trước khi chạy AI filter.");
+            }
 
-            // 4. Phase 2 — Deep Evaluation (only for suitable candidates)
-            session.setStatus(FilterStatus.DEEP_EVALUATING);
-            filterSessionRepository.save(session);
+            List<Application> applications = applicationRepository.findByJobIdOrderByAppliedAtDesc(jobId);
+            if (applications.isEmpty()) {
+                throw new BadRequestException("Chưa có ứng viên nào ứng tuyển vào vị trí này.");
+            }
 
-            int suitableCount = 0;
+            User employer = userRepository.findById(employerId)
+                    .orElseThrow(() -> new ResourceNotFoundException("User", employerId));
+
+            String conditionsJson = serializeConditions(conditions);
+            AiFilterSession session = AiFilterSession.builder()
+                    .job(job)
+                    .createdBy(employer)
+                    .status(FilterStatus.PRE_FILTERING)
+                    .totalCandidates(applications.size())
+                    .filterConditions(conditionsJson)
+                    .build();
+            session = filterSessionRepository.save(session);
+
+            JobSnapshot jobSnap = new JobSnapshot(
+                    job.getId(),
+                    job.getTitle(),
+                    safe(job.getDescription()),
+                    safe(job.getRequirements()),
+                    extractJobSkills(job),
+                    job.getJobLevel() != null ? job.getJobLevel().name() : "N/A"
+            );
+
+            List<CandidateSnapshot> candidateSnaps = new ArrayList<>(applications.size());
             for (Application app : applications) {
-                if (!suitableAppIds.contains(app.getId())) continue;
+                CandidateProfile profile = app.getCandidateProfile();
+                CvFile cvFile = app.getCvFile();
+                candidateSnaps.add(new CandidateSnapshot(
+                        app.getId(),
+                        profile.getUser().getFullName(),
+                        profile.getHeadline() != null ? profile.getHeadline() : "",
+                        profile.getSummary() != null ? profile.getSummary() : "",
+                        profile.getYearsOfExperience() != null ? profile.getYearsOfExperience() : 0,
+                        cvFile != null ? cvFile.getFilePath() : null,
+                        cvFile != null ? cvFile.getFileName() : null
+                ));
+            }
+
+            return new FilterInitContext(session.getId(), jobSnap, candidateSnaps, conditionsJson);
+        });
+
+        try {
+            // 2. Outside DB transaction: Phase 1 — Pre-filter via Gemini
+            Map<Long, PreFilterEntry> preFilterResults =
+                    runPreFilter(ctx.job(), ctx.candidates(), ctx.conditionsJson());
+
+            // 3. Short write transaction: persist Phase 1 results & move to DEEP_EVALUATING
+            record Phase1Saved(Map<Long, Long> resultIdByAppId, Set<Long> suitableAppIds) {}
+            Phase1Saved phase1 = transactionTemplate.execute(status -> {
+                AiFilterSession session = filterSessionRepository.findById(ctx.sessionId())
+                        .orElseThrow(() -> new ResourceNotFoundException("FilterSession", ctx.sessionId()));
+
+                Map<Long, Long> resultIds = new HashMap<>();
+                Set<Long> suitableIds = new LinkedHashSet<>();
+                for (CandidateSnapshot cand : ctx.candidates()) {
+                    PreFilterEntry entry = preFilterResults.getOrDefault(
+                            cand.applicationId(), new PreFilterEntry("NEEDS_REVIEW", ""));
+                    String classification = entry.classification();
+
+                    AiFilterResult result = AiFilterResult.builder()
+                            .filterSession(session)
+                            .application(applicationRepository.getReferenceById(cand.applicationId()))
+                            .phase(FilterPhase.PRE_FILTER)
+                            .classification(mapPreFilterClassification(classification))
+                            .confidence(FilterConfidence.MEDIUM)
+                            .preFilterReason(entry.reason())
+                            .build();
+                    result = filterResultRepository.save(result);
+                    resultIds.put(cand.applicationId(), result.getId());
+
+                    if ("SUITABLE".equals(classification) || "NEEDS_REVIEW".equals(classification)) {
+                        suitableIds.add(cand.applicationId());
+                    }
+                }
+
+                session.setNotSuitableCount(ctx.candidates().size() - suitableIds.size());
+                session.setStatus(FilterStatus.DEEP_EVALUATING);
+                filterSessionRepository.save(session);
+                return new Phase1Saved(resultIds, suitableIds);
+            });
+
+            // 4. Phase 2 — Deep Evaluation: AI calls outside transaction, short write TX per candidate
+            int suitableCount = 0;
+            for (CandidateSnapshot cand : ctx.candidates()) {
+                if (!phase1.suitableAppIds().contains(cand.applicationId())) {
+                    continue;
+                }
 
                 try {
-                    DeepEvalResult deepResult = runDeepEvaluation(job, app, conditionsJson);
-
-                    AiFilterResult existing = savedResultsByAppId.get(app.getId());
-                    if (existing != null) {
-                        existing.setPhase(FilterPhase.DEEP_EVAL);
-                        existing.setMatchScore(deepResult.matchScore);
-                        existing.setClassification(deepResult.classification);
-                        existing.setConfidence(deepResult.confidence);
-                        existing.setSummary(deepResult.summary);
-                        existing.setStrengths(toJson(deepResult.strengths));
-                        existing.setMissingRequirements(toJson(deepResult.missingRequirements));
-                        existing.setRecommendation(deepResult.recommendation);
-                        filterResultRepository.save(existing);
+                    DeepEvalResult deepResult = runDeepEvaluation(ctx.job(), cand, ctx.conditionsJson());
+                    Long resultId = phase1.resultIdByAppId().get(cand.applicationId());
+                    if (resultId != null) {
+                        transactionTemplate.executeWithoutResult(status -> {
+                            AiFilterResult existing = filterResultRepository.findById(resultId).orElse(null);
+                            if (existing != null) {
+                                existing.setPhase(FilterPhase.DEEP_EVAL);
+                                existing.setMatchScore(deepResult.matchScore);
+                                existing.setClassification(deepResult.classification);
+                                existing.setConfidence(deepResult.confidence);
+                                existing.setSummary(deepResult.summary);
+                                existing.setStrengths(toJson(deepResult.strengths));
+                                existing.setMissingRequirements(toJson(deepResult.missingRequirements));
+                                existing.setRecommendation(deepResult.recommendation);
+                                filterResultRepository.save(existing);
+                            }
+                        });
                     }
 
                     if (deepResult.classification != FilterClassification.NOT_SUITABLE) {
                         suitableCount++;
                     }
                 } catch (Exception e) {
-                    log.error("Deep eval failed for applicationId={}: {}", app.getId(), e.getMessage());
+                    log.error("Deep eval failed for applicationId={}: {}", cand.applicationId(), e.getMessage());
                 }
             }
 
-            // 5. Complete
-            session.setSuitableCount(suitableCount);
-            session.setStatus(FilterStatus.COMPLETED);
-            session.setCompletedAt(LocalDateTime.now());
-            filterSessionRepository.save(session);
+            // 5. Short write transaction: mark session COMPLETED and build response
+            final int finalSuitableCount = suitableCount;
+            return transactionTemplate.execute(status -> {
+                AiFilterSession session = filterSessionRepository.findById(ctx.sessionId())
+                        .orElseThrow(() -> new ResourceNotFoundException("FilterSession", ctx.sessionId()));
+                session.setSuitableCount(finalSuitableCount);
+                session.setStatus(FilterStatus.COMPLETED);
+                session.setCompletedAt(LocalDateTime.now());
+                filterSessionRepository.save(session);
+                return toSessionResponse(session);
+            });
 
         } catch (Exception e) {
             log.error("Smart Filter failed: {}", e.getMessage(), e);
-            session.setStatus(FilterStatus.FAILED);
-            session.setErrorMessage(e.getMessage());
-            filterSessionRepository.save(session);
+            return transactionTemplate.execute(status -> {
+                AiFilterSession session = filterSessionRepository.findById(ctx.sessionId())
+                        .orElseThrow(() -> new ResourceNotFoundException("FilterSession", ctx.sessionId()));
+                session.setStatus(FilterStatus.FAILED);
+                session.setErrorMessage(e.getMessage());
+                filterSessionRepository.save(session);
+                return toSessionResponse(session);
+            });
         }
-
-        return toSessionResponse(session);
     }
 
     @Override
@@ -199,19 +271,17 @@ public class AiFilterServiceImpl implements AiFilterService {
 
     private record PreFilterEntry(String classification, String reason) {}
 
-    private Map<Long, PreFilterEntry> runPreFilter(Job job, List<Application> applications, String conditionsJson) {
-        log.info("📋 Phase 1: Pre-filtering {} candidates", applications.size());
+    private Map<Long, PreFilterEntry> runPreFilter(JobSnapshot job, List<CandidateSnapshot> candidates, String conditionsJson) {
+        log.info("📋 Phase 1: Pre-filtering {} candidates", candidates.size());
 
-        // Build candidate snippets JSON
         List<Map<String, Object>> snippets = new ArrayList<>();
-        for (Application app : applications) {
-            CandidateProfile profile = app.getCandidateProfile();
+        for (CandidateSnapshot cand : candidates) {
             Map<String, Object> snippet = new LinkedHashMap<>();
-            snippet.put("candidateId", app.getId());
-            snippet.put("name", profile.getUser().getFullName());
-            snippet.put("currentTitle", profile.getHeadline() != null ? profile.getHeadline() : "");
-            snippet.put("summary", profile.getSummary() != null ? profile.getSummary() : "");
-            snippet.put("yearsOfExperience", profile.getYearsOfExperience() != null ? profile.getYearsOfExperience() : 0);
+            snippet.put("candidateId", cand.applicationId());
+            snippet.put("name", cand.name());
+            snippet.put("currentTitle", cand.currentTitle());
+            snippet.put("summary", cand.summary());
+            snippet.put("yearsOfExperience", cand.yearsOfExperience());
             snippets.add(snippet);
         }
 
@@ -222,14 +292,12 @@ public class AiFilterServiceImpl implements AiFilterService {
             throw new RuntimeException("Failed to serialize candidate snippets", e);
         }
 
-        String skills = extractJobSkills(job);
-
         String prompt = String.format(PromptTemplates.CV_BATCH_PRE_FILTER_PROMPT,
-                job.getTitle(),
-                safe(job.getDescription()),
-                safe(job.getRequirements()),
-                skills,
-                job.getJobLevel() != null ? job.getJobLevel().name() : "N/A",
+                job.title(),
+                job.description(),
+                job.requirements(),
+                job.skills(),
+                job.jobLevel(),
                 conditionsJson,
                 snippetsJson
         );
@@ -264,30 +332,29 @@ public class AiFilterServiceImpl implements AiFilterService {
     //  PHASE 2 — DEEP EVALUATION
     // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-    private DeepEvalResult runDeepEvaluation(Job job, Application app, String conditionsJson) {
-        log.info("🔍 Phase 2: Deep evaluating applicationId={}", app.getId());
+    private DeepEvalResult runDeepEvaluation(JobSnapshot job, CandidateSnapshot cand, String conditionsJson) {
+        log.info("🔍 Phase 2: Deep evaluating applicationId={}", cand.applicationId());
 
-        // Extract CV content by uploading to Gemini
-        CvFile cvFile = app.getCvFile();
         String cvContent;
         try {
-            Path filePath = fileStorageService.getFilePath(cvFile.getFilePath());
-            String mimeType = getMimeType(cvFile.getFileName());
+            if (cand.cvFilePath() == null) {
+                throw new IllegalStateException("CV file missing");
+            }
+            Path filePath = fileStorageService.getFilePath(cand.cvFilePath());
+            String mimeType = getMimeType(cand.cvFileName());
             cvContent = geminiClient.chatWithFile(filePath, mimeType,
                     "Extract all text content from this CV/Resume document. Return only the plain text, no formatting or markdown.");
         } catch (Exception e) {
-            log.warn("Could not extract CV content for appId={}: {}", app.getId(), e.getMessage());
+            log.warn("Could not extract CV content for appId={}: {}", cand.applicationId(), e.getMessage());
             cvContent = "CV content could not be extracted.";
         }
 
-        String skills = extractJobSkills(job);
-
         String prompt = String.format(PromptTemplates.CV_DEEP_EVALUATION_PROMPT,
-                job.getTitle(),
-                safe(job.getDescription()),
-                safe(job.getRequirements()),
-                skills,
-                job.getJobLevel() != null ? job.getJobLevel().name() : "N/A",
+                job.title(),
+                job.description(),
+                job.requirements(),
+                job.skills(),
+                job.jobLevel(),
                 conditionsJson,
                 cvContent
         );

@@ -7,7 +7,8 @@ import com.smarthire.backend.features.interview.dto.UpdateInterviewRequest;
 import com.smarthire.backend.features.interview.service.InterviewService;
 import com.smarthire.backend.infrastructure.ai.service.AiService;
 import com.smarthire.backend.shared.dto.ApiResponse;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
@@ -25,6 +26,7 @@ public class InterviewController {
 
     private final InterviewService interviewService;
     private final AiService aiService;
+    private final ObjectMapper objectMapper = JsonMapper.builder().build();
 
     @PostMapping
     @PreAuthorize("hasAnyRole('HR', 'ADMIN')")
@@ -91,8 +93,7 @@ public class InterviewController {
     public ResponseEntity<ApiResponse<Object>> generateQuestions(@PathVariable Long applicationId) {
         String jsonResult = interviewService.generateQuestions(applicationId);
         try {
-            ObjectMapper mapper = new ObjectMapper();
-            return ResponseEntity.ok(ApiResponse.success("Generated questions", mapper.readTree(jsonResult)));
+            return ResponseEntity.ok(ApiResponse.success("Generated questions", objectMapper.readTree(jsonResult)));
         } catch (Exception e) {
             return ResponseEntity.ok(ApiResponse.success("Generated questions", jsonResult));
         }
@@ -110,8 +111,7 @@ public class InterviewController {
 
         String jsonResult = aiService.evaluateVirtualInterviewAnswer(jobTitle, question, answer);
         try {
-            ObjectMapper mapper = new ObjectMapper();
-            return ResponseEntity.ok(ApiResponse.success("Evaluated answer", mapper.readTree(jsonResult)));
+            return ResponseEntity.ok(ApiResponse.success("Evaluated answer", objectMapper.readTree(jsonResult)));
         } catch (Exception e) {
             return ResponseEntity.ok(ApiResponse.success("Evaluated answer", jsonResult));
         }

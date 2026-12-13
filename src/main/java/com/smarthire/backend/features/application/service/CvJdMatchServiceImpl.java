@@ -17,6 +17,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
 
@@ -33,43 +34,47 @@ public class CvJdMatchServiceImpl implements CvJdMatchService {
     private final ApplicationAiResultRepository aiResultRepository;
     private final JobRepository jobRepository;
     private final AiService aiService;
+    private final TransactionTemplate transactionTemplate;
 
     @Override
-    @Transactional
     public CvJdMatchResponse triggerMatch(Long applicationId, boolean forceReAnalyze) {
-        Application application = applicationRepository.findById(applicationId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        "Application not found with id: " + applicationId));
-        verifyApplicationAccess(application);
+        record MatchLoadResult(CvJdMatchResponse cachedResponse, Application application) {}
 
-        // Nếu đã có result và không force → trả về result cũ
-        if (!forceReAnalyze && application.getAiResult() != null) {
-            log.info("📋 AI Result already exists for application {} — returning cached result", applicationId);
-            return toResponse(application.getAiResult(), application);
+        // 1. Short read transaction: load application, verify access, preload lazy relations
+        MatchLoadResult loaded = transactionTemplate.execute(status -> {
+            Application application = applicationRepository.findById(applicationId)
+                    .orElseThrow(() -> new ResourceNotFoundException(
+                            "Application not found with id: " + applicationId));
+            verifyApplicationAccess(application);
+
+            if (!forceReAnalyze && application.getAiResult() != null) {
+                log.info("📋 AI Result already exists for application {} — returning cached result", applicationId);
+                return new MatchLoadResult(toResponse(application.getAiResult(), application), null);
+            }
+
+            // Initialize lazy relations needed outside transaction
+            if (application.getCvFile() != null) {
+                application.getCvFile().getFilePath();
+            }
+            if (application.getJob() != null && application.getJob().getSkills() != null) {
+                application.getJob().getSkills().size();
+            }
+            return new MatchLoadResult(null, application);
+        });
+
+        if (loaded.cachedResponse() != null) {
+            return loaded.cachedResponse();
         }
 
-        // Xóa result cũ nếu force re-analyze
-        if (forceReAnalyze && application.getAiResult() != null) {
-            log.info("🔄 Force re-analyze — deleting old AI result for application {}", applicationId);
-            aiResultRepository.delete(application.getAiResult());
-            aiResultRepository.flush();
-            application.setAiResult(null);
-        }
-
-        // Gọi AI matching
+        // 2. Outside DB transaction: call AI matching
+        ApplicationAiResult computed;
         try {
-            ApplicationAiResult aiResult = aiService.matchCvWithJob(application);
-            aiResult = aiResultRepository.save(aiResult);
-            application.setAiResult(aiResult);
+            computed = aiService.matchCvWithJob(loaded.application());
             log.info("✅ AI CV-JD matching completed for application {} — score={}",
-                    applicationId, aiResult.getMatchScore());
-            return toResponse(aiResult, application);
+                    applicationId, computed.getMatchScore());
         } catch (Exception e) {
             log.error("❌ AI CV-JD matching failed for application {}: {}", applicationId, e.getMessage());
-
-            // Tạo fallback result để ghi nhận lỗi
-            ApplicationAiResult fallback = ApplicationAiResult.builder()
-                    .application(application)
+            computed = ApplicationAiResult.builder()
                     .matchScore(0)
                     .skillMatch(0)
                     .experienceMatch(0)
@@ -78,10 +83,30 @@ public class CvJdMatchServiceImpl implements CvJdMatchService {
                     .gaps(List.of("AI service error"))
                     .recommendations(List.of("Please try re-analyzing later"))
                     .build();
-            fallback = aiResultRepository.save(fallback);
-            application.setAiResult(fallback);
-            return toResponse(fallback, application);
         }
+
+        // 3. Short write transaction: replace old result if forced and persist new result
+        final ApplicationAiResult resultToSave = computed;
+        return transactionTemplate.execute(status -> {
+            Application managed = applicationRepository.findById(applicationId)
+                    .orElseThrow(() -> new ResourceNotFoundException(
+                            "Application not found with id: " + applicationId));
+
+            if (managed.getAiResult() != null) {
+                if (!forceReAnalyze) {
+                    return toResponse(managed.getAiResult(), managed);
+                }
+                log.info("🔄 Force re-analyze — deleting old AI result for application {}", applicationId);
+                aiResultRepository.delete(managed.getAiResult());
+                aiResultRepository.flush();
+                managed.setAiResult(null);
+            }
+
+            resultToSave.setApplication(managed);
+            ApplicationAiResult saved = aiResultRepository.save(resultToSave);
+            managed.setAiResult(saved);
+            return toResponse(saved, managed);
+        });
     }
 
     @Override

@@ -46,6 +46,7 @@ uploads/
 *.log
 logs/
 compile_output.txt
+error_output.txt
 
 ### Origin Main Additions ###
 # Compiled class file

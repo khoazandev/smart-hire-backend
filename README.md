@@ -7,7 +7,7 @@
 
   [![CI](https://github.com/khoazandev/smart-hire-backend/actions/workflows/ci.yml/badge.svg)](https://github.com/khoazandev/smart-hire-backend/actions/workflows/ci.yml)
   ![Java 17](https://img.shields.io/badge/Java-17-ED8B00?logo=openjdk&logoColor=white)
-  ![Spring Boot 4.0.4](https://img.shields.io/badge/Spring%20Boot-4.0.4-6DB33F?logo=springboot&logoColor=white)
+  ![Spring Boot 4.0.10](https://img.shields.io/badge/Spring%20Boot-4.0.10-6DB33F?logo=springboot&logoColor=white)
   ![MySQL](https://img.shields.io/badge/MySQL-8+-4479A1?logo=mysql&logoColor=white)
 
   [Live Frontend Demo (Static Mock Mode)](https://khoazandev.github.io/smart-hire-web/) · [Frontend Repository (`smart-hire-web`)](https://github.com/khoazandev/smart-hire-web) · [Architecture Guide](BACKEND_ARCHITECTURE.md) · [API Reference](API_DOCUMENTATION.md)
@@ -87,11 +87,11 @@ flowchart LR
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Runtime & Framework** | Java 17, Spring Boot 4.0.4, Spring Web MVC, Spring Validation, Spring WebSocket (STOMP/SockJS), Spring Mail |
-| **Security & Auth** | Spring Security, JJWT 0.12.6, BCrypt, GitHub OAuth2 (state cookie + one-time code exchange) |
-| **Persistence** | MySQL (`mysql-connector-j`), Spring Data JPA / Hibernate, H2 (MySQL compatibility mode for tests) |
-| **AI & Document Parsing** | Google GenAI SDK (`google-genai` 1.0.0), Ollama HTTP API, FPT AI IDR API, Apache PDFBox 3.0.1, Apache POI 5.2.5 |
-| **API Docs & Tooling** | SpringDoc OpenAPI 2.8.5 (dev only), Maven Wrapper (`mvnw`), `springboot4-dotenv`, Lombok, Multi-stage Temurin 17 `Dockerfile`, GitHub Actions CI |
+| **Runtime & Framework** | Java 17, Spring Boot 4.0.10, Spring Web MVC, Spring Validation, Spring WebSocket (STOMP/SockJS), Spring Mail |
+| **Security & Auth** | Spring Security, JJWT 0.13.0, BCrypt, GitHub OAuth2 (state cookie + one-time code exchange) |
+| **Persistence** | MySQL 8+ (`mysql-connector-j`), Spring Data JPA / Hibernate, H2 (MySQL compatibility mode for tests) |
+| **AI & Document Parsing** | Google GenAI SDK (`google-genai` 2.9.0), Ollama HTTP API, FPT AI IDR API, Apache PDFBox 3.0.8, Apache POI 6.0.0 |
+| **API Docs & Tooling** | SpringDoc OpenAPI 3.0.3 (dev only), Maven Wrapper (`mvnw`), `springboot4-dotenv` (5.1.0), Lombok, Multi-stage Temurin 17 `Dockerfile`, Docker Compose (MySQL 8), GitHub Actions CI |
 
 ---
 
@@ -100,7 +100,7 @@ flowchart LR
 1. **Layered Authorization & IDOR Prevention**: URL-level RBAC in `SecurityConfig` is paired with `@PreAuthorize` annotations and service-layer ownership checks across applications, employer pipelines, interviews, onboarding documents, and CV downloads so candidates and HRs cannot read or mutate another tenant's records.
 2. **Hardened GitHub OAuth2 Without Token-in-URL Leaks**: `OAuthFlowService` binds a random `HttpOnly`/`SameSite=Lax` state cookie verified in constant time (`MessageDigest.isEqual`) and redirects the browser with a 60-second single-use code exchanged via `POST /api/v1/auth/oauth/exchange` rather than placing JWTs in query strings. *Trade-off*: pending exchange codes and auth rate-limit windows use bounded in-memory `ConcurrentHashMap` stores (5,000 codes / 10,000 IPs) — minimal operational footprint for single-instance deployment, designed to move to Redis when horizontally scaling.
 3. **Private Document Isolation & Magic-Byte Validation**: `WebConfig` and `SecurityConfig` deny direct static serving of `/uploads/cv/**` and `/uploads/onboarding_docs/**`; sensitive files are streamed only via authenticated endpoints with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`. `FileStorageService` verifies file magic bytes (and caps DOCX ZIP entries at 1,000) instead of trusting client-supplied MIME types.
-4. **Authenticated WebSockets & Fail-Fast Production Guardrails**: `WebSocketAuthInterceptor` validates JWTs on STOMP `CONNECT` and rejects unauthenticated `SUBSCRIBE`/`SEND` frames. In `prod`, `application-prod.properties`, `@Profile("!prod")` on `SwaggerConfig`, and `StartupValidator` disable Swagger/OpenAPI, turn off dev seeders, drop localhost CORS defaults, and abort startup if `spring.jpa.hibernate.ddl-auto` is set to `update` or `create`.
+4. **Authenticated & Topic-Authorized WebSockets + Non-Transactional AI Calls**: `WebSocketAuthInterceptor` validates JWTs on STOMP `CONNECT`, enforces ownership on `SUBSCRIBE` (`/user/{userId}/queue/notifications` restricted to self; `/topic/jobs/{jobId}/applications` restricted to job-owning HR/ADMIN), and rejects unauthenticated `SEND` frames. Long-running AI calls (Ollama, Gemini, FPT AI) execute outside `@Transactional` boundaries using short `TransactionTemplate` read/write blocks so HikariCP connections are never held during LLM latency. In `prod`, `application-prod.properties`, `@Profile("!prod")` on `SwaggerConfig`, and `StartupValidator` disable Swagger/OpenAPI, turn off dev seeders, drop localhost CORS defaults, and abort startup if `spring.jpa.hibernate.ddl-auto` is set to `update` or `create`.
 5. **Security Regression Tests & Export Hygiene**: `ReportExportServiceImpl` neutralizes CSV formula injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`), `EmailTemplates` escapes user-supplied HTML, and `AuthController`/`AuthServiceImpl` return uniform rate-limited responses on forgot-password to prevent account enumeration — all guarded by 17 targeted tests in `SecurityHardeningTest`.
 
 ---
@@ -193,10 +193,11 @@ Tests run against an isolated in-memory **H2 database in MySQL compatibility mod
 .\mvnw.cmd -B test
 ```
 
-**Test Suite (20 tests across 3 classes):**
+**Test Suite (27 tests across 4 classes):**
 
-- `SmartHireBackendApplicationTests` (1 test) — Spring Boot application context startup check.
+- `SmartHireBackendApplicationTests` (1 test) — Spring Boot 4.0.10 application context startup check (H2 MySQL mode, SpringDoc 3.0.3, JPA repositories).
 - `AuthServiceImplTest` (2 tests) — User registration token issuance and duplicate-email conflict handling.
 - `SecurityHardeningTest` (17 tests) — Role & ownership/IDOR checks, upload magic-byte & DOCX ZIP validation, authenticated download headers, GitHub OAuth state & one-time exchange code flow, STOMP WebSocket JWT enforcement, rate-limited uniform forgot-password responses, CSV formula injection neutralization, HTML email escaping, prod Swagger lockout, and safe database seeder defaults.
+- `UpgradeRound5Test` (7 tests) — STOMP `SUBSCRIBE` user/topic authorization, AI calls executing outside DB transactions, idempotent `POST /api/v1/onboarding/complete`, DB aggregation & public job pagination headers, and Java 17 smoke tests for PDFBox 3.0.8, Apache POI 6.0.0, and Jackson 3.
 
 **CI Pipeline:** `.github/workflows/ci.yml` runs `./mvnw -B test` on Temurin JDK 17 for every push and pull request using SHA-pinned GitHub Actions (`actions/checkout`, `actions/setup-java`).

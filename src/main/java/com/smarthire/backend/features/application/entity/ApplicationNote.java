@@ -7,7 +7,9 @@ import lombok.*;
 import java.time.LocalDateTime;
 
 @Entity
-@Table(name = "application_notes")
+@Table(name = "application_notes", indexes = {
+        @Index(name = "idx_application_notes_application", columnList = "application_id")
+})
 @Getter
 @Setter
 @NoArgsConstructor

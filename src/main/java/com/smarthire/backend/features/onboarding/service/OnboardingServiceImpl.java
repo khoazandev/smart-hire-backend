@@ -7,6 +7,8 @@ import com.smarthire.backend.features.auth.entity.User;
 import com.smarthire.backend.features.auth.repository.UserRepository;
 import com.smarthire.backend.features.candidate.dto.CvFileResponse;
 import com.smarthire.backend.features.candidate.entity.AiCvParsed;
+import com.smarthire.backend.features.candidate.entity.CandidateEducation;
+import com.smarthire.backend.features.candidate.entity.CandidateExperience;
 import com.smarthire.backend.features.candidate.entity.CandidateProfile;
 import com.smarthire.backend.features.candidate.entity.CandidateSkill;
 import com.smarthire.backend.features.candidate.entity.CvFile;
@@ -31,7 +33,12 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
+
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
 
 @Service
 @RequiredArgsConstructor
@@ -47,6 +54,7 @@ public class OnboardingServiceImpl implements OnboardingService {
     private final CandidateSkillRepository skillRepository;
     private final CandidateExperienceRepository experienceRepository;
     private final CandidateEducationRepository educationRepository;
+    private final TransactionTemplate transactionTemplate;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Override
@@ -83,25 +91,37 @@ public class OnboardingServiceImpl implements OnboardingService {
     }
 
     @Override
-    @Transactional
     public ParseStatusResponse getParseStatus(Long cvFileId) {
-        AiCvParsed aiCvParsed = aiCvParsedRepository.findByCvFileId(cvFileId)
-                .orElseThrow(() -> new ResourceNotFoundException("AiCvParsed for CV", cvFileId));
+        record ParseSnapshot(Long parsedId, ParseStatus status, String parsedData, String errorMessage, String userEmail) {}
 
-        User currentUser = SecurityUtils.getCurrentUser();
-        Long ownerUserId = aiCvParsed.getCvFile() != null
-                && aiCvParsed.getCvFile().getCandidateProfile() != null
-                && aiCvParsed.getCvFile().getCandidateProfile().getUser() != null
-                ? aiCvParsed.getCvFile().getCandidateProfile().getUser().getId()
-                : null;
-        if (currentUser.getRole() != Role.ADMIN && !currentUser.getId().equals(ownerUserId)) {
-            throw new ForbiddenException("You do not have permission to access this CV parse status");
-        }
+        // 1. Short read transaction: verify ownership and snapshot current parse state
+        ParseSnapshot snap = transactionTemplate.execute(status -> {
+            AiCvParsed aiCvParsed = aiCvParsedRepository.findByCvFileId(cvFileId)
+                    .orElseThrow(() -> new ResourceNotFoundException("AiCvParsed for CV", cvFileId));
+
+            User currentUser = SecurityUtils.getCurrentUser();
+            Long ownerUserId = aiCvParsed.getCvFile() != null
+                    && aiCvParsed.getCvFile().getCandidateProfile() != null
+                    && aiCvParsed.getCvFile().getCandidateProfile().getUser() != null
+                    ? aiCvParsed.getCvFile().getCandidateProfile().getUser().getId()
+                    : null;
+            if (currentUser.getRole() != Role.ADMIN && !currentUser.getId().equals(ownerUserId)) {
+                throw new ForbiddenException("You do not have permission to access this CV parse status");
+            }
+
+            return new ParseSnapshot(
+                    aiCvParsed.getId(),
+                    aiCvParsed.getStatus(),
+                    aiCvParsed.getParsedData(),
+                    aiCvParsed.getErrorMessage(),
+                    SecurityUtils.getCurrentUserEmail()
+            );
+        });
 
         // Nếu đã COMPLETED trước đó → trả kết quả từ DB
-        if (aiCvParsed.getStatus() == ParseStatus.COMPLETED && aiCvParsed.getParsedData() != null) {
+        if (snap.status() == ParseStatus.COMPLETED && snap.parsedData() != null) {
             try {
-                VerifiedCvData cachedData = objectMapper.readValue(aiCvParsed.getParsedData(), VerifiedCvData.class);
+                VerifiedCvData cachedData = objectMapper.readValue(snap.parsedData(), VerifiedCvData.class);
                 cachedData.setCvFileId(cvFileId);
                 return ParseStatusResponse.builder()
                         .status(ParseStatus.COMPLETED)
@@ -113,21 +133,26 @@ public class OnboardingServiceImpl implements OnboardingService {
             }
         }
 
-        // Nếu PROCESSING hoặc PENDING → Gọi Gemini AI synchronous
-        if (aiCvParsed.getStatus() == ParseStatus.PROCESSING || aiCvParsed.getStatus() == ParseStatus.PENDING) {
+        // 2. Outside DB transaction: nếu PROCESSING hoặc PENDING → gọi AI synchronous
+        if (snap.status() == ParseStatus.PROCESSING || snap.status() == ParseStatus.PENDING) {
             try {
                 log.info("🤖 Starting AI CV parse for cvFileId={}", cvFileId);
                 VerifiedCvData parsedData = aiService.parseCvFile(cvFileId);
 
-                // Nếu email trống → dùng email user hiện tại
                 if (parsedData.getEmail() == null || parsedData.getEmail().isEmpty()) {
-                    parsedData.setEmail(SecurityUtils.getCurrentUserEmail());
+                    parsedData.setEmail(snap.userEmail());
                 }
 
-                // Lưu kết quả vào DB
-                aiCvParsed.setParsedData(objectMapper.writeValueAsString(parsedData));
-                aiCvParsed.setStatus(ParseStatus.COMPLETED);
-                aiCvParsedRepository.save(aiCvParsed);
+                String serialized = objectMapper.writeValueAsString(parsedData);
+
+                // 3. Short write transaction: persist COMPLETED result
+                transactionTemplate.executeWithoutResult(txStatus -> {
+                    AiCvParsed managed = aiCvParsedRepository.findByCvFileId(cvFileId)
+                            .orElseThrow(() -> new ResourceNotFoundException("AiCvParsed for CV", cvFileId));
+                    managed.setParsedData(serialized);
+                    managed.setStatus(ParseStatus.COMPLETED);
+                    aiCvParsedRepository.save(managed);
+                });
 
                 log.info("✅ AI CV parse completed for cvFileId={}", cvFileId);
 
@@ -138,9 +163,14 @@ public class OnboardingServiceImpl implements OnboardingService {
                         .build();
             } catch (Exception e) {
                 log.error("❌ AI CV parse failed for cvFileId={}: {}", cvFileId, e.getMessage());
-                aiCvParsed.setStatus(ParseStatus.FAILED);
-                aiCvParsed.setErrorMessage("AI parsing failed: " + e.getMessage());
-                aiCvParsedRepository.save(aiCvParsed);
+                String errMsg = "AI parsing failed: " + e.getMessage();
+                transactionTemplate.executeWithoutResult(txStatus -> {
+                    aiCvParsedRepository.findByCvFileId(cvFileId).ifPresent(managed -> {
+                        managed.setStatus(ParseStatus.FAILED);
+                        managed.setErrorMessage(errMsg);
+                        aiCvParsedRepository.save(managed);
+                    });
+                });
 
                 return ParseStatusResponse.builder()
                         .status(ParseStatus.FAILED)
@@ -151,8 +181,8 @@ public class OnboardingServiceImpl implements OnboardingService {
 
         // FAILED status
         return ParseStatusResponse.builder()
-                .status(aiCvParsed.getStatus())
-                .message(aiCvParsed.getErrorMessage())
+                .status(snap.status())
+                .message(snap.errorMessage())
                 .build();
     }
 
@@ -199,54 +229,97 @@ public class OnboardingServiceImpl implements OnboardingService {
             profile.setPersonalWebsite(cvData.getWebsite());
             profile.setSummary(cvData.getSummary());
 
-            // Save skills
+            // Save skills (idempotent: skip duplicates already on profile or repeated in request)
             if (cvData.getSkills() != null && !cvData.getSkills().isEmpty()) {
-                cvData.getSkills().forEach(skillName -> {
-                    if (skillName != null && !skillName.trim().isEmpty()) {
+                Set<String> existingSkills = new HashSet<>();
+                for (CandidateSkill existing : skillRepository.findByCandidateProfileId(profile.getId())) {
+                    if (existing.getSkillName() != null) {
+                        existingSkills.add(existing.getSkillName().trim().toLowerCase(Locale.ROOT));
+                    }
+                }
+                for (String skillName : cvData.getSkills()) {
+                    if (skillName == null || skillName.trim().isEmpty()) {
+                        continue;
+                    }
+                    String trimmed = skillName.trim();
+                    if (existingSkills.add(trimmed.toLowerCase(Locale.ROOT))) {
                         skillRepository.save(CandidateSkill.builder()
                                 .candidateProfile(profile)
-                                .skillName(skillName.trim())
-                                .proficiencyLevel(com.smarthire.backend.shared.enums.ProficiencyLevel.BEGINNER) // default
+                                .skillName(trimmed)
+                                .proficiencyLevel(com.smarthire.backend.shared.enums.ProficiencyLevel.BEGINNER)
                                 .build());
                     }
-                });
+                }
             }
 
-            // Save experiences
+            // Save experiences (idempotent by company + title + startDate + endDate)
             if (cvData.getExperience() != null && !cvData.getExperience().isEmpty()) {
-                cvData.getExperience().forEach(exp -> {
-                    experienceRepository.save(com.smarthire.backend.features.candidate.entity.CandidateExperience.builder()
-                            .candidateProfile(profile)
-                            .companyName(exp.getCompany() != null ? exp.getCompany() : "")
-                            .title(exp.getTitle() != null ? exp.getTitle() : "")
-                            .startDate(exp.getStartDate() != null ? exp.getStartDate() : "")
-                            .endDate(exp.getEndDate() != null ? exp.getEndDate() : "")
-                            .description(exp.getDescription() != null ? exp.getDescription() : "")
-                            .build());
-                });
+                Set<String> existingExps = new HashSet<>();
+                for (CandidateExperience existing : experienceRepository.findByCandidateProfileIdOrderByStartDateDesc(profile.getId())) {
+                    existingExps.add(experienceKey(
+                            existing.getCompanyName(), existing.getTitle(),
+                            existing.getStartDate(), existing.getEndDate()));
+                }
+                for (VerifiedCvData.ExperienceData exp : cvData.getExperience()) {
+                    if (exp == null) {
+                        continue;
+                    }
+                    String company = exp.getCompany() != null ? exp.getCompany().trim() : "";
+                    String title = exp.getTitle() != null ? exp.getTitle().trim() : "";
+                    String startDate = exp.getStartDate() != null ? exp.getStartDate().trim() : "";
+                    String endDate = exp.getEndDate() != null ? exp.getEndDate().trim() : "";
+                    if (existingExps.add(experienceKey(company, title, startDate, endDate))) {
+                        experienceRepository.save(CandidateExperience.builder()
+                                .candidateProfile(profile)
+                                .companyName(company)
+                                .title(title)
+                                .startDate(startDate)
+                                .endDate(endDate)
+                                .description(exp.getDescription() != null ? exp.getDescription() : "")
+                                .build());
+                    }
+                }
             }
 
-            // Save educations
+            // Save educations (idempotent by institution + degree + major + startDate + endDate)
             if (cvData.getEducation() != null && !cvData.getEducation().isEmpty()) {
-                cvData.getEducation().forEach(edu -> {
-                    educationRepository.save(com.smarthire.backend.features.candidate.entity.CandidateEducation.builder()
-                            .candidateProfile(profile)
-                            .institution(edu.getSchool() != null ? edu.getSchool() : "")
-                            .degree(edu.getDegree() != null ? edu.getDegree() : "")
-                            .fieldOfStudy(edu.getMajor() != null ? edu.getMajor() : "")
-                            .startDate(edu.getStartDate() != null ? edu.getStartDate() : "")
-                            .endDate(edu.getEndDate() != null ? edu.getEndDate() : "")
-                            .build());
-                });
+                Set<String> existingEdus = new HashSet<>();
+                for (CandidateEducation existing : educationRepository.findByCandidateProfileIdOrderByStartDateDesc(profile.getId())) {
+                    existingEdus.add(educationKey(
+                            existing.getInstitution(), existing.getDegree(), existing.getFieldOfStudy(),
+                            existing.getStartDate(), existing.getEndDate()));
+                }
+                for (VerifiedCvData.EducationData edu : cvData.getEducation()) {
+                    if (edu == null) {
+                        continue;
+                    }
+                    String school = edu.getSchool() != null ? edu.getSchool().trim() : "";
+                    String degree = edu.getDegree() != null ? edu.getDegree().trim() : "";
+                    String major = edu.getMajor() != null ? edu.getMajor().trim() : "";
+                    String startDate = edu.getStartDate() != null ? edu.getStartDate().trim() : "";
+                    String endDate = edu.getEndDate() != null ? edu.getEndDate().trim() : "";
+                    if (existingEdus.add(educationKey(school, degree, major, startDate, endDate))) {
+                        educationRepository.save(CandidateEducation.builder()
+                                .candidateProfile(profile)
+                                .institution(school)
+                                .degree(degree)
+                                .fieldOfStudy(major)
+                                .startDate(startDate)
+                                .endDate(endDate)
+                                .build());
+                    }
+                }
             }
         }
 
         // 3. Update job level and role
-        try {
-            JobLevel jobLevel = JobLevel.valueOf(request.getExperienceLevel().toUpperCase());
-            profile.setJobLevel(jobLevel);
-        } catch (IllegalArgumentException e) {
-            log.warn("Invalid experience level provided: {}", request.getExperienceLevel());
+        if (request.getExperienceLevel() != null && !request.getExperienceLevel().isBlank()) {
+            try {
+                JobLevel jobLevel = JobLevel.valueOf(request.getExperienceLevel().toUpperCase(Locale.ROOT));
+                profile.setJobLevel(jobLevel);
+            } catch (IllegalArgumentException e) {
+                log.warn("Invalid experience level provided: {}", request.getExperienceLevel());
+            }
         }
 
         profile.setHeadline(request.getRoleId());
@@ -258,5 +331,18 @@ public class OnboardingServiceImpl implements OnboardingService {
         userRepository.save(currentUser);
 
         log.info("Onboarding completed for user: {}", currentUser.getEmail());
+    }
+
+    private String experienceKey(String company, String title, String startDate, String endDate) {
+        return normalize(company) + "|" + normalize(title) + "|" + normalize(startDate) + "|" + normalize(endDate);
+    }
+
+    private String educationKey(String institution, String degree, String major, String startDate, String endDate) {
+        return normalize(institution) + "|" + normalize(degree) + "|" + normalize(major) + "|"
+                + normalize(startDate) + "|" + normalize(endDate);
+    }
+
+    private String normalize(String value) {
+        return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
     }
 }

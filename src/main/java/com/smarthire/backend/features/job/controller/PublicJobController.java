@@ -2,16 +2,20 @@ package com.smarthire.backend.features.job.controller;
 
 import com.smarthire.backend.core.exception.ResourceNotFoundException;
 import com.smarthire.backend.features.job.dto.JobResponse;
+import com.smarthire.backend.features.job.dto.JobSkillDto;
 import com.smarthire.backend.features.job.entity.Job;
 import com.smarthire.backend.features.job.repository.JobRepository;
 import com.smarthire.backend.features.job.repository.JobSpecifications;
-import com.smarthire.backend.features.job.dto.JobSkillDto;
 import com.smarthire.backend.features.job.service.JobService;
 import com.smarthire.backend.shared.constants.ApiPaths;
 import com.smarthire.backend.shared.dto.ApiResponse;
 import com.smarthire.backend.shared.enums.JobStatus;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.math.BigDecimal;
@@ -22,26 +26,42 @@ import java.util.List;
 @RequiredArgsConstructor
 public class PublicJobController {
 
+    private static final int DEFAULT_PAGE_SIZE = 50;
+    private static final int MAX_PAGE_SIZE = 100;
+
     private final JobRepository jobRepository;
     private final JobService jobService;
 
     @GetMapping
+    @Transactional(readOnly = true)
     public ResponseEntity<ApiResponse<List<JobResponse>>> searchJobs(
             @RequestParam(required = false) String keyword,
             @RequestParam(required = false) String location,
             @RequestParam(required = false) String jobLevel,
             @RequestParam(required = false) String jobType,
             @RequestParam(required = false) BigDecimal salaryMin,
-            @RequestParam(required = false) BigDecimal salaryMax) {
+            @RequestParam(required = false) BigDecimal salaryMax,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "" + DEFAULT_PAGE_SIZE) int size) {
 
-        List<Job> jobs = jobRepository.findAll(
-                JobSpecifications.search(keyword, location, jobLevel, jobType, salaryMin, salaryMax));
+        int safePage = Math.max(0, page);
+        int safeSize = Math.min(Math.max(1, size), MAX_PAGE_SIZE);
+        PageRequest pageable = PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "createdAt"));
 
-        List<JobResponse> responses = jobs.stream()
+        Page<Job> jobPage = jobRepository.findAll(
+                JobSpecifications.search(keyword, location, jobLevel, jobType, salaryMin, salaryMax),
+                pageable);
+
+        List<JobResponse> responses = jobPage.getContent().stream()
                 .map(this::toResponse)
                 .toList();
 
-        return ResponseEntity.ok(ApiResponse.success(responses));
+        return ResponseEntity.ok()
+                .header("X-Total-Count", String.valueOf(jobPage.getTotalElements()))
+                .header("X-Total-Pages", String.valueOf(jobPage.getTotalPages()))
+                .header("X-Page", String.valueOf(safePage))
+                .header("X-Page-Size", String.valueOf(safeSize))
+                .body(ApiResponse.success(responses));
     }
 
     @GetMapping("/{id}")

@@ -9,7 +9,10 @@ import lombok.*;
 import java.time.LocalDateTime;
 
 @Entity
-@Table(name = "onboarding_documents")
+@Table(name = "onboarding_documents", indexes = {
+        @Index(name = "idx_onboarding_docs_app_type", columnList = "application_id, document_type"),
+        @Index(name = "idx_onboarding_docs_status", columnList = "status")
+})
 @Getter
 @Setter
 @NoArgsConstructor

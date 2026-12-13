@@ -17,7 +17,7 @@ import com.smarthire.backend.features.auth.repository.UserRepository;
 import com.smarthire.backend.features.candidate.entity.CandidateProfile;
 import com.smarthire.backend.features.job.entity.Job;
 import com.smarthire.backend.features.job.repository.JobRepository;
-import com.smarthire.backend.features.onboarding.entity.OnboardingDocument;
+import com.smarthire.backend.features.onboarding.enums.VerificationStatus;
 import com.smarthire.backend.features.onboarding.repository.OnboardingDocumentRepository;
 import com.smarthire.backend.infrastructure.ai.service.AiService;
 import com.smarthire.backend.infrastructure.storage.FileStorageService;
@@ -31,10 +31,14 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.net.MalformedURLException;
 import java.nio.file.Path;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 @Service
 @RequiredArgsConstructor
@@ -50,6 +54,7 @@ public class EmployerApplicationServiceImpl implements EmployerApplicationServic
     private final AiService aiService;
     private final OnboardingDocumentRepository onboardingDocumentRepository;
     private final FileStorageService fileStorageService;
+    private final TransactionTemplate transactionTemplate;
 
     @Override
     @Transactional(readOnly = true)
@@ -59,11 +64,12 @@ public class EmployerApplicationServiceImpl implements EmployerApplicationServic
         verifyEmployerOwnsJob(job, employerId);
 
         Page<Application> applications = applicationRepository.findByJobId(jobId, pageable);
-        
+        Map<Long, Long> onboardingCounts = loadOnboardingDocCounts(applications.getContent());
+
         List<EmployerApplicationResponse> dtoList = applications.stream()
-                .map(this::toEmployerResponse)
+                .map(app -> toEmployerResponse(app, onboardingCounts))
                 .toList();
-                
+
         // Filtering and sorting is simplified here for demonstration, ideally handled in DB
         return ApplicantListResponse.builder()
                 .data(dtoList)
@@ -76,8 +82,9 @@ public class EmployerApplicationServiceImpl implements EmployerApplicationServic
     public List<EmployerApplicationResponse> getAllApplicantsForEmployer(Long employerId) {
         try {
             List<Application> applications = applicationRepository.findByJob_CreatedBy_IdOrderByAppliedAtDesc(employerId);
+            Map<Long, Long> onboardingCounts = loadOnboardingDocCounts(applications);
             return applications.stream()
-                    .map(this::toEmployerResponse)
+                    .map(app -> toEmployerResponse(app, onboardingCounts))
                     .toList();
         } catch (Exception e) {
             log.error("Error fetching applicants for employer {}: {}", employerId, e.getMessage(), e);
@@ -86,48 +93,71 @@ public class EmployerApplicationServiceImpl implements EmployerApplicationServic
     }
 
     @Override
-    @Transactional
     public EmployerApplicationResponse getApplicantDetail(Long jobId, Long applicantId, Long employerId) {
-        Application app = getApplicationAndVerifyEmployer(jobId, applicantId, employerId);
-        
-        // Auto-generate AI Result if missing
-        if (app.getAiResult() == null) {
-            try {
-                ApplicationAiResult aiResult = aiService.matchCvWithJob(app);
-                aiResult = aiResultRepository.save(aiResult);
-                app.setAiResult(aiResult);
-                log.info("✅ AI match generated for application {}", app.getId());
-            } catch (Exception e) {
-                log.error("❌ AI match failed for application {}: {}", app.getId(), e.getMessage());
-                // Fallback: create basic result
-                ApplicationAiResult fallback = ApplicationAiResult.builder()
-                        .application(app)
-                        .matchScore(0)
-                        .skillMatch(0)
-                        .experienceMatch(0)
-                        .summary("AI analysis is currently unavailable. Please try re-analyzing.")
-                        .strengths(List.of())
-                        .gaps(List.of())
-                        .recommendations(List.of())
-                        .build();
-                app.setAiResult(aiResultRepository.save(fallback));
+        record DetailLoadResult(EmployerApplicationResponse readyResponse, Application applicationForAi) {}
+
+        // 1. Short read transaction: verify access and check if AI result already exists
+        DetailLoadResult loaded = transactionTemplate.execute(status -> {
+            Application app = getApplicationAndVerifyEmployer(jobId, applicantId, employerId);
+            if (app.getAiResult() != null) {
+                return new DetailLoadResult(toEmployerResponse(app, loadOnboardingDocCounts(List.of(app))), null);
             }
+            if (app.getCvFile() != null) {
+                app.getCvFile().getFilePath();
+            }
+            if (app.getJob() != null && app.getJob().getSkills() != null) {
+                app.getJob().getSkills().size();
+            }
+            return new DetailLoadResult(null, app);
+        });
+
+        if (loaded.readyResponse() != null) {
+            return loaded.readyResponse();
         }
-        
-        return toEmployerResponse(app);
+
+        // 2. Outside DB transaction: generate AI match result
+        ApplicationAiResult computed;
+        try {
+            computed = aiService.matchCvWithJob(loaded.applicationForAi());
+            log.info("✅ AI match generated for application {}", applicantId);
+        } catch (Exception e) {
+            log.error("❌ AI match failed for application {}: {}", applicantId, e.getMessage());
+            computed = ApplicationAiResult.builder()
+                    .matchScore(0)
+                    .skillMatch(0)
+                    .experienceMatch(0)
+                    .summary("AI analysis is currently unavailable. Please try re-analyzing.")
+                    .strengths(List.of())
+                    .gaps(List.of())
+                    .recommendations(List.of())
+                    .build();
+        }
+
+        // 3. Short write transaction: persist AI result and build DTO
+        final ApplicationAiResult resultToSave = computed;
+        return transactionTemplate.execute(status -> {
+            Application managed = getApplicationAndVerifyEmployer(jobId, applicantId, employerId);
+            if (managed.getAiResult() == null) {
+                resultToSave.setApplication(managed);
+                ApplicationAiResult saved = aiResultRepository.save(resultToSave);
+                managed.setAiResult(saved);
+            }
+            return toEmployerResponse(managed, loadOnboardingDocCounts(List.of(managed)));
+        });
     }
 
     @Override
-    @Transactional
     public EmployerApplicationResponse updateStage(Long jobId, Long applicantId, Long employerId, ChangeStageRequest request) {
-        Application app = getApplicationAndVerifyEmployer(jobId, applicantId, employerId);
-        coreApplicationService.changeStage(app.getId(), request);
+        transactionTemplate.executeWithoutResult(status -> getApplicationAndVerifyEmployer(jobId, applicantId, employerId));
+        coreApplicationService.changeStage(applicantId, request);
         try {
             return getApplicantDetail(jobId, applicantId, employerId);
         } catch (Exception e) {
             log.warn("Could not fetch full detail after stage update (e.g. AI analysis failed): {}", e.getMessage());
-            // Return a minimal response so the client knows stage update succeeded
-            return toEmployerResponse(applicationRepository.findById(applicantId).orElse(app));
+            return transactionTemplate.execute(status -> {
+                Application app = getApplicationAndVerifyEmployer(jobId, applicantId, employerId);
+                return toEmployerResponse(app, loadOnboardingDocCounts(List.of(app)));
+            });
         }
     }
 
@@ -155,27 +185,27 @@ public class EmployerApplicationServiceImpl implements EmployerApplicationServic
     }
 
     @Override
-    @Transactional
     public AiAnalysisResponse reAnalyzeApplicant(Long jobId, Long applicantId, Long employerId) {
-        Application app = getApplicationAndVerifyEmployer(jobId, applicantId, employerId);
-        
-        ApplicationAiResult result = app.getAiResult();
-        if (result != null) {
-            aiResultRepository.delete(result);
-            aiResultRepository.flush();
-            app.setAiResult(null);
-        }
-        
+        // 1. Short read transaction: verify access & preload lazy data for AI
+        Application app = transactionTemplate.execute(status -> {
+            Application loaded = getApplicationAndVerifyEmployer(jobId, applicantId, employerId);
+            if (loaded.getCvFile() != null) {
+                loaded.getCvFile().getFilePath();
+            }
+            if (loaded.getJob() != null && loaded.getJob().getSkills() != null) {
+                loaded.getJob().getSkills().size();
+            }
+            return loaded;
+        });
+
+        // 2. Outside DB transaction: run AI re-analysis
+        ApplicationAiResult computed;
         try {
-            ApplicationAiResult newResult = aiService.matchCvWithJob(app);
-            newResult = aiResultRepository.save(newResult);
-            app.setAiResult(newResult);
-            log.info("✅ AI re-analysis completed for application {}", app.getId());
-            return toAiAnalysisResponse(newResult);
+            computed = aiService.matchCvWithJob(app);
+            log.info("✅ AI re-analysis completed for application {}", applicantId);
         } catch (Exception e) {
             log.error("❌ AI re-analysis failed: {}", e.getMessage());
-            ApplicationAiResult fallback = ApplicationAiResult.builder()
-                    .application(app)
+            computed = ApplicationAiResult.builder()
                     .matchScore(0)
                     .skillMatch(0)
                     .experienceMatch(0)
@@ -184,10 +214,23 @@ public class EmployerApplicationServiceImpl implements EmployerApplicationServic
                     .gaps(List.of("AI service error"))
                     .recommendations(List.of())
                     .build();
-            fallback = aiResultRepository.save(fallback);
-            app.setAiResult(fallback);
-            return toAiAnalysisResponse(fallback);
         }
+
+        // 3. Short write transaction: replace previous AI result & save new one
+        final ApplicationAiResult resultToSave = computed;
+        return transactionTemplate.execute(status -> {
+            Application managed = getApplicationAndVerifyEmployer(jobId, applicantId, employerId);
+            ApplicationAiResult existing = managed.getAiResult();
+            if (existing != null) {
+                aiResultRepository.delete(existing);
+                aiResultRepository.flush();
+                managed.setAiResult(null);
+            }
+            resultToSave.setApplication(managed);
+            ApplicationAiResult saved = aiResultRepository.save(resultToSave);
+            managed.setAiResult(saved);
+            return toAiAnalysisResponse(saved);
+        });
     }
 
     @Override
@@ -237,7 +280,23 @@ public class EmployerApplicationServiceImpl implements EmployerApplicationServic
         }
     }
 
-    private EmployerApplicationResponse toEmployerResponse(Application app) {
+    private Map<Long, Long> loadOnboardingDocCounts(List<Application> applications) {
+        List<Long> onboardingAppIds = applications.stream()
+                .filter(a -> a.getStage() == ApplicationStage.OFFER || a.getStage() == ApplicationStage.HIRED)
+                .map(Application::getId)
+                .toList();
+        if (onboardingAppIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<Long, Long> counts = new HashMap<>();
+        for (Object[] row : onboardingDocumentRepository.countByApplicationIdsExcludingStatus(
+                onboardingAppIds, VerificationStatus.REJECTED)) {
+            counts.put(((Number) row[0]).longValue(), ((Number) row[1]).longValue());
+        }
+        return counts;
+    }
+
+    private EmployerApplicationResponse toEmployerResponse(Application app, Map<Long, Long> onboardingDocCounts) {
         CandidateProfile cp = app.getCandidateProfile();
         
         // Lấy skills từ Job requirements thay vì hardcode
@@ -294,22 +353,15 @@ public class EmployerApplicationServiceImpl implements EmployerApplicationServic
                 .skills(skills)
                 .activities(activities)
                 .notes(notes)
-                .onboardingProgress(calculateOnboardingProgress(app))
+                .onboardingProgress(calculateOnboardingProgress(app, onboardingDocCounts))
                 .build();
     }
 
-    private String calculateOnboardingProgress(Application app) {
+    private String calculateOnboardingProgress(Application app, Map<Long, Long> onboardingDocCounts) {
         if (app.getStage() != ApplicationStage.OFFER && app.getStage() != ApplicationStage.HIRED) {
             return null;
         }
-        
-        List<OnboardingDocument> docs = onboardingDocumentRepository.findByApplication_Id(app.getId());
-        // Count all uploaded documents (Verified + Pending) to show activity to HR, but EXCLUDE REJECTED
-        long submitted = docs.stream()
-            .filter(d -> d.getStatus() != com.smarthire.backend.features.onboarding.enums.VerificationStatus.REJECTED)
-            .count();
-        
-        // Return submitted count / total required (Assumed 6)
+        long submitted = onboardingDocCounts.getOrDefault(app.getId(), 0L);
         return submitted + "/6";
     }
 

@@ -24,6 +24,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.nio.file.Path;
@@ -39,98 +40,105 @@ public class OnboardingDocumentServiceImpl implements OnboardingDocumentService 
     private final ApplicationRepository applicationRepository;
     private final FileStorageService fileStorageService;
     private final AiService aiService;
+    private final TransactionTemplate transactionTemplate;
 
     @Override
-    @Transactional
     public OnboardingDocumentResponse uploadDocument(Long applicationId, Long userId, MultipartFile file, DocumentType type) {
-        Application application = getApplicationAndVerifyAccess(applicationId, userId);
+        // 1. Short read transaction: verify access, stage, and read candidate name
+        String profileName = transactionTemplate.execute(status -> {
+            Application application = getApplicationAndVerifyAccess(applicationId, userId);
 
-        if (application.getStage() != ApplicationStage.OFFER && application.getStage() != ApplicationStage.HIRED) {
-            throw new BadRequestException("Chỉ có thể tải lên hồ sơ nhận việc khi trạng thái ứng tuyển là OFFER hoặc HIRED");
-        }
+            if (application.getStage() != ApplicationStage.OFFER && application.getStage() != ApplicationStage.HIRED) {
+                throw new BadRequestException("Chỉ có thể tải lên hồ sơ nhận việc khi trạng thái ứng tuyển là OFFER hoặc HIRED");
+            }
 
-        // 1. Lưu file xuống ổ cứng (private folder)
+            CandidateProfile candidate = application.getCandidateProfile();
+            return candidate != null && candidate.getUser() != null
+                    ? candidate.getUser().getFullName()
+                    : "Ứng viên";
+        });
+
+        // 2. Outside DB transaction: save file on disk & run FPT AI verification if ID card
         String relativePath = fileStorageService.storeOnboardingFile(file, "onboarding_docs");
         Path absolutePath = fileStorageService.getFilePath(relativePath);
 
-        VerificationStatus status = VerificationStatus.PENDING;
+        VerificationStatus verificationStatus = VerificationStatus.PENDING;
         String aiFeedback = null;
 
-        // 2. Chạy AI Verify nếu là giấy tờ tùy thân
         if (type == DocumentType.ID_FRONT || type == DocumentType.ID_BACK) {
             String mimeType = file.getContentType();
             OnboardingAiVerificationResult aiResult = aiService.verifyIdCardImage(absolutePath, mimeType);
 
             if (!aiResult.isValid()) {
-                status = VerificationStatus.REJECTED;
+                verificationStatus = VerificationStatus.REJECTED;
                 aiFeedback = aiResult.getFeedbackReason();
                 log.warn("AI Rejected ID Document for application {}: {}", applicationId, aiFeedback);
             } else {
-                CandidateProfile candidate = application.getCandidateProfile();
                 String extractedName = aiResult.getExtractedName();
-                String profileName = candidate.getUser() != null ? candidate.getUser().getFullName() : "Ứng viên";
-                
-                // OCR Name cross-check (Cơ bản)
                 if (extractedName != null && !extractedName.isBlank() && profileName != null && !profileName.isBlank()) {
                     boolean isMatch = checkNameMatch(profileName, extractedName);
                     if (!isMatch) {
-                        status = VerificationStatus.REJECTED;
+                        verificationStatus = VerificationStatus.REJECTED;
                         aiFeedback = String.format("Tên trên CCCD (%s) không khớp với tên hồ sơ (%s). Vui lòng kiểm tra lại.", extractedName, profileName);
                         log.warn("Name mismatch! Profile: {}, OCR: {}", profileName, extractedName);
                     } else {
-                        status = VerificationStatus.VERIFIED;
+                        verificationStatus = VerificationStatus.VERIFIED;
                         aiFeedback = "Hồ sơ CCCD hợp lệ và tên ứng viên trùng khớp.";
                     }
                 } else {
-                    status = VerificationStatus.VERIFIED;
+                    verificationStatus = VerificationStatus.VERIFIED;
                     aiFeedback = "Không xác nhận được tên chính xác qua OCR, nhưng hình ảnh CCCD hợp lệ.";
                 }
             }
         }
 
-        // 3. Cập nhật hoặc lưu mới vào DB
-        List<OnboardingDocument> existingDocs = onboardingDocumentRepository.findByApplication_Id(applicationId)
-                .stream()
-                .filter(d -> d.getDocumentType() == type)
-                .collect(Collectors.toList());
-
+        // 3. Short write transaction: upsert OnboardingDocument and collect obsolete file paths
+        final VerificationStatus finalStatus = verificationStatus;
+        final String finalFeedback = aiFeedback;
         List<String> obsoleteFilePaths = new java.util.ArrayList<>();
-        OnboardingDocument document;
-        if (!existingDocs.isEmpty()) {
-            // Cập nhật bản ghi đã có để tránh sinh ra trùng lặp (duplication)
-            document = existingDocs.get(0);
-            if (document.getFilePath() != null && !document.getFilePath().equals(relativePath)) {
-                obsoleteFilePaths.add(document.getFilePath());
-            }
-            document.setFilePath(relativePath);
-            document.setStatus(status);
-            document.setAiFeedback(aiFeedback);
-            
-            // Xóa các bản ghi thừa nếu bị trùng lặp do lỗi trước đây
-            if (existingDocs.size() > 1) {
-                for (int i = 1; i < existingDocs.size(); i++) {
-                    OnboardingDocument dup = existingDocs.get(i);
-                    if (dup.getFilePath() != null && !dup.getFilePath().equals(relativePath)) {
-                        obsoleteFilePaths.add(dup.getFilePath());
-                    }
-                    onboardingDocumentRepository.delete(dup);
+        OnboardingDocumentResponse response = transactionTemplate.execute(txStatus -> {
+            Application application = getApplicationAndVerifyAccess(applicationId, userId);
+
+            List<OnboardingDocument> existingDocs = onboardingDocumentRepository.findByApplication_Id(applicationId)
+                    .stream()
+                    .filter(d -> d.getDocumentType() == type)
+                    .collect(Collectors.toList());
+
+            OnboardingDocument document;
+            if (!existingDocs.isEmpty()) {
+                document = existingDocs.get(0);
+                if (document.getFilePath() != null && !document.getFilePath().equals(relativePath)) {
+                    obsoleteFilePaths.add(document.getFilePath());
                 }
+                document.setFilePath(relativePath);
+                document.setStatus(finalStatus);
+                document.setAiFeedback(finalFeedback);
+
+                if (existingDocs.size() > 1) {
+                    for (int i = 1; i < existingDocs.size(); i++) {
+                        OnboardingDocument dup = existingDocs.get(i);
+                        if (dup.getFilePath() != null && !dup.getFilePath().equals(relativePath)) {
+                            obsoleteFilePaths.add(dup.getFilePath());
+                        }
+                        onboardingDocumentRepository.delete(dup);
+                    }
+                }
+            } else {
+                document = OnboardingDocument.builder()
+                        .application(application)
+                        .documentType(type)
+                        .filePath(relativePath)
+                        .status(finalStatus)
+                        .aiFeedback(finalFeedback)
+                        .build();
             }
-        } else {
-            // Tạo mới nếu chưa từng tải lên
-            document = OnboardingDocument.builder()
-                    .application(application)
-                    .documentType(type)
-                    .filePath(relativePath)
-                    .status(status)
-                    .aiFeedback(aiFeedback)
-                    .build();
-        }
 
-        document = onboardingDocumentRepository.save(document);
+            document = onboardingDocumentRepository.save(document);
+            return mapToResponse(document);
+        });
+
         obsoleteFilePaths.forEach(fileStorageService::deleteFile);
-
-        return mapToResponse(document);
+        return response;
     }
 
     @Override

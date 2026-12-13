@@ -1,6 +1,7 @@
 package com.smarthire.backend.core.security;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import com.smarthire.backend.shared.constants.ErrorCodes;
 import com.smarthire.backend.shared.dto.ApiResponse;
 import jakarta.servlet.ServletException;
@@ -16,7 +17,7 @@ import java.io.IOException;
 @Component
 public class CustomAccessDeniedHandler implements AccessDeniedHandler {
 
-    private final ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+    private final ObjectMapper objectMapper = JsonMapper.builder().build();
 
     @Override
     public void handle(HttpServletRequest request,
@@ -33,7 +34,7 @@ public class CustomAccessDeniedHandler implements AccessDeniedHandler {
         );
 
         try (var writer = response.getWriter()) {
-            objectMapper.writeValue(writer, body);
+            writer.write(objectMapper.writeValueAsString(body));
             writer.flush();
         }
     }

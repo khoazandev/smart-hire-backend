@@ -12,7 +12,6 @@ import com.smarthire.backend.features.candidate.repository.CvFileRepository;
 import com.smarthire.backend.features.dashboard.dto.CandidateDashboardResponse;
 import com.smarthire.backend.features.dashboard.dto.RecentApplicationItem;
 import com.smarthire.backend.features.dashboard.dto.WeeklyActivityItem;
-import com.smarthire.backend.features.interview.entity.InterviewRoom;
 import com.smarthire.backend.features.interview.repository.InterviewRoomRepository;
 import com.smarthire.backend.shared.enums.ApplicationStage;
 import com.smarthire.backend.shared.enums.InterviewStatus;
@@ -85,21 +84,14 @@ public class CandidateDashboardServiceImpl implements CandidateDashboardService 
                         .build())
                 .toList();
 
-        // ── Upcoming interviews ──
-        // Count interviews for applications owned by this candidate that are SCHEDULED
+        // ── Upcoming interviews (counted directly in DB) ──
         long upcomingInterviews = 0;
         if (candidateProfileId != null) {
-            // Get all application ids for this candidate
             List<Long> appIds = allApps.stream().map(Application::getId).toList();
             if (!appIds.isEmpty()) {
-                List<InterviewRoom> scheduledInterviews = interviewRoomRepository
-                        .findByStatusOrderByScheduledAtAsc(InterviewStatus.SCHEDULED);
-                upcomingInterviews = scheduledInterviews.stream()
-                        .filter(ir -> ir.getApplication() != null
-                                && appIds.contains(ir.getApplication().getId())
-                                && ir.getScheduledAt() != null
-                                && ir.getScheduledAt().isAfter(LocalDateTime.now()))
-                        .count();
+                upcomingInterviews = interviewRoomRepository
+                        .countByApplicationIdInAndStatusAndScheduledAtAfter(
+                                appIds, InterviewStatus.SCHEDULED, LocalDateTime.now());
             }
         }
 
@@ -136,17 +128,17 @@ public class CandidateDashboardServiceImpl implements CandidateDashboardService 
         }
 
         // Has education
-        if (candidateProfileId != null && !educationRepository.findByCandidateProfileIdOrderByStartDateDesc(candidateProfileId).isEmpty()) {
+        if (candidateProfileId != null && educationRepository.existsByCandidateProfileId(candidateProfileId)) {
             score += 20;
         }
 
         // Has experience
-        if (candidateProfileId != null && !experienceRepository.findByCandidateProfileIdOrderByStartDateDesc(candidateProfileId).isEmpty()) {
+        if (candidateProfileId != null && experienceRepository.existsByCandidateProfileId(candidateProfileId)) {
             score += 20;
         }
 
         // Has skills
-        if (candidateProfileId != null && !skillRepository.findByCandidateProfileId(candidateProfileId).isEmpty()) {
+        if (candidateProfileId != null && skillRepository.existsByCandidateProfileId(candidateProfileId)) {
             score += 15;
         }
 

@@ -7,6 +7,7 @@ import com.smarthire.backend.shared.enums.JobStatus;
 import com.smarthire.backend.shared.enums.JobType;
 import jakarta.persistence.*;
 import lombok.*;
+import org.hibernate.annotations.BatchSize;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -15,7 +16,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 @Entity
-@Table(name = "jobs")
+@Table(name = "jobs", indexes = {
+        @Index(name = "idx_jobs_company", columnList = "company_id"),
+        @Index(name = "idx_jobs_created_by", columnList = "created_by"),
+        @Index(name = "idx_jobs_status_created_at", columnList = "status, created_at"),
+        @Index(name = "idx_jobs_level_type", columnList = "job_level, job_type")
+})
 @Getter
 @Setter
 @NoArgsConstructor
@@ -81,6 +87,7 @@ public class Job {
     private JobStatus status = JobStatus.DRAFT;
 
     @OneToMany(mappedBy = "job", cascade = CascadeType.ALL, orphanRemoval = true)
+    @BatchSize(size = 50)
     @Builder.Default
     private List<JobSkill> skills = new ArrayList<>();
 

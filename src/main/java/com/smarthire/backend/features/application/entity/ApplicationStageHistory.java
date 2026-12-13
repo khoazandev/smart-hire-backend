@@ -8,7 +8,10 @@ import lombok.*;
 import java.time.LocalDateTime;
 
 @Entity
-@Table(name = "application_stage_history")
+@Table(name = "application_stage_history", indexes = {
+        @Index(name = "idx_stage_history_application", columnList = "application_id"),
+        @Index(name = "idx_stage_history_created_at", columnList = "created_at")
+})
 @Getter
 @Setter
 @NoArgsConstructor

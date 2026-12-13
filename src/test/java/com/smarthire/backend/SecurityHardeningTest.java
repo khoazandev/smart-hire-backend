@@ -108,6 +108,9 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 
@@ -143,6 +146,15 @@ class SecurityHardeningTest {
     @AfterEach
     void clearSecurityContext() {
         SecurityContextHolder.clearContext();
+    }
+
+    private TransactionTemplate immediateTx() {
+        return new TransactionTemplate() {
+            @Override
+            public <T> T execute(TransactionCallback<T> action) {
+                return action.doInTransaction(mock(TransactionStatus.class));
+            }
+        };
     }
 
     private void authenticateAs(User user) {
@@ -224,7 +236,7 @@ class SecurityHardeningTest {
         ApplicationAiResultRepository aiResultRepo = mock(ApplicationAiResultRepository.class);
 
         ApplicationServiceImpl service = new ApplicationServiceImpl(
-                appRepo, realtime, profileRepo, cvRepo, notif, jobRepo, ai, aiResultRepo);
+                appRepo, realtime, profileRepo, cvRepo, notif, jobRepo, ai, aiResultRepo, immediateTx());
 
         User candidateA = User.builder().id(10L).email("a@ex.com").role(Role.CANDIDATE).isActive(true).build();
         User candidateB = User.builder().id(20L).email("b@ex.com").role(Role.CANDIDATE).isActive(true).build();
@@ -278,7 +290,7 @@ class SecurityHardeningTest {
         FileStorageService storage = mock(FileStorageService.class);
 
         EmployerApplicationServiceImpl service = new EmployerApplicationServiceImpl(
-                appRepo, aiResultRepo, noteRepo, userRepo, jobRepo, coreApp, ai, docRepo, storage);
+                appRepo, aiResultRepo, noteRepo, userRepo, jobRepo, coreApp, ai, docRepo, storage, immediateTx());
 
         User ownerHr = User.builder().id(1L).email("owner@hr.com").role(Role.HR).isActive(true).build();
         User intruderHr = User.builder().id(2L).email("other@hr.com").role(Role.HR).isActive(true).build();
@@ -307,7 +319,7 @@ class SecurityHardeningTest {
         AiService aiService = mock(AiService.class);
 
         InterviewServiceImpl service = new InterviewServiceImpl(
-                roomRepo, appRepo, profileRepo, emailService, aiService);
+                roomRepo, appRepo, profileRepo, emailService, aiService, immediateTx());
 
         User candidate = User.builder().id(10L).email("cand@ex.com").role(Role.CANDIDATE).isActive(true).build();
         User ownerHr = User.builder().id(20L).email("hr1@ex.com").role(Role.HR).isActive(true).build();
@@ -357,7 +369,7 @@ class SecurityHardeningTest {
         CandidateEducationRepository eduRepo = mock(CandidateEducationRepository.class);
 
         OnboardingServiceImpl service = new OnboardingServiceImpl(
-                profileRepo, cvFileService, cvFileRepo, parsedRepo, userRepo, aiService, skillRepo, expRepo, eduRepo);
+                profileRepo, cvFileService, cvFileRepo, parsedRepo, userRepo, aiService, skillRepo, expRepo, eduRepo, immediateTx());
 
         User owner = User.builder().id(1L).email("owner@ex.com").role(Role.CANDIDATE).isActive(true).build();
         User attacker = User.builder().id(2L).email("attacker@ex.com").role(Role.CANDIDATE).isActive(true).build();
@@ -592,7 +604,8 @@ class SecurityHardeningTest {
     void webSocketAuthInterceptor_RejectsMissingInvalidJwtAndUnauthenticatedSubscribe() {
         JwtUtil jwtUtil = mock(JwtUtil.class);
         CustomUserDetailsService uds = mock(CustomUserDetailsService.class);
-        WebSocketAuthInterceptor interceptor = new WebSocketAuthInterceptor(jwtUtil, uds);
+        JobRepository jobRepo = mock(JobRepository.class);
+        WebSocketAuthInterceptor interceptor = new WebSocketAuthInterceptor(jwtUtil, uds, jobRepo);
         MessageChannel channel = mock(MessageChannel.class);
 
         // Missing Authorization header

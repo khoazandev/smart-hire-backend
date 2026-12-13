@@ -11,7 +11,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 @Entity
-@Table(name = "ai_filter_sessions")
+@Table(name = "ai_filter_sessions", indexes = {
+        @Index(name = "idx_ai_filter_sessions_job_creator", columnList = "job_id, created_by")
+})
 @Getter
 @Setter
 @NoArgsConstructor
